@@ -1,5 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "alias": ["pathify-iq.vercel.app"],
+  "github": {
+    "autoAlias": true
+  },
   "crons": [
     {
       "path": "/api/sync",
