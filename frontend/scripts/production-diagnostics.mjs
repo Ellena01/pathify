@@ -97,6 +97,68 @@ add('\n=== Public browser configuration embedded in live scripts ===');
   }
 }
 
+
+add('\n=== Live Supabase Auth and database prerequisites (public anon key only) ===');
+{
+  const login = await get(`${production}/login?authprobe=${Date.now()}`);
+  let host = null;
+  let anonKey = null;
+  if (!login.error) {
+    const scripts = [...login.body.matchAll(/<script[^>]+src="([^"]+)"/g)].map((match) => match[1].replace(/&amp;/g, '&'));
+    for (const src of scripts) {
+      const result = await get(new URL(src, production).href);
+      if (result.error) continue;
+      const hostMatch = result.body.match(/https:\/\/([a-z0-9-]+)\.supabase\.co/i);
+      const keyMatch = result.body.match(/eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+      if (hostMatch) host = hostMatch[1];
+      if (keyMatch) anonKey = keyMatch[0];
+      if (host && anonKey) break;
+    }
+  }
+  if (!host || !anonKey) {
+    add('Unable to extract the public Supabase URL/key pair from the live browser build.');
+  } else {
+    const base = `https://${host}.supabase.co`;
+    const headers = { apikey: anonKey, authorization: `Bearer ${anonKey}`, 'content-type': 'application/json' };
+    add(`supabase_project=${host}`);
+    add('key_value=[redacted]');
+    for (const [label, path, options] of [
+      ['auth_health', '/auth/v1/health', { headers }],
+      ['auth_settings', '/auth/v1/settings', { headers }],
+      ['database_readiness', '/rest/v1/rpc/auth_readiness', { method: 'POST', headers, body: '{}' }],
+      ['anonymous_profiles', '/rest/v1/user_profiles?select=id&limit=1', { headers }],
+      ['auth_invalid_credentials_probe', '/auth/v1/token?grant_type=password', { method: 'POST', headers, body: JSON.stringify({ email: 'pathify-auth-probe@example.invalid', password: 'not-a-real-account-password' }) }],
+    ]) {
+      add(`\n--- ${label} ---`);
+      const result = await get(`${base}${path}`, options);
+      if (result.error) { add(`error=${result.error}`); continue; }
+      add(`HTTP ${result.response.status}`);
+      const requestId = result.response.headers.get('sb-request-id') || result.response.headers.get('x-request-id');
+      if (requestId) add(`request_id=${requestId}`);
+      let body = redact(result.body);
+      if (label === 'auth_settings') {
+        try {
+          const data = JSON.parse(result.body);
+          const safe = {
+            external: data.external,
+            disable_signup: data.disable_signup,
+            mailer_autoconfirm: data.mailer_autoconfirm,
+            phone_autoconfirm: data.phone_autoconfirm,
+            sms_autoconfirm: data.sms_autoconfirm,
+            password_min_length: data.password_min_length,
+            password_required_characters: data.password_required_characters,
+            mailer_secure_email_change_enabled: data.mailer_secure_email_change_enabled,
+            security_captcha_enabled: data.security_captcha_enabled,
+            rate_limit: data.rate_limit,
+          };
+          body = JSON.stringify(safe, null, 2);
+        } catch {}
+      }
+      add(body.slice(0, 6000));
+    }
+  }
+}
+
 const output = report.join('\n');
 console.log(output);
 await writeFile('/tmp/production-diagnostic-report.txt', output);
