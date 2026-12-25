@@ -1,170 +1,202 @@
-import { NextResponse } from 'next/server';
-import { createClient } from '@/utils/supabase/server';
-import { isTrackerStage, parseTrackedRow, type TrackedOpportunity } from '@/lib/tracker';
+import { apiError, apiJson, databaseApiError, isUuid, readJsonObject, requireApiUser } from '@/lib/api';
+import { withTimeout } from '@/lib/http';
+import { sanitizeExternalUrl } from '@/lib/security';
+import { isIsoDate, isTrackerStage, parseApplicationEvent, parseTrackedRow, TRACKER_PRIORITIES, type TrackerPriority } from '@/lib/tracker';
 
 export const runtime = 'nodejs';
+const COLUMNS = 'id, job_url, job_data, stage, notes, applied_at, deadline, next_action, progress, priority, completed_at, status_changed_at, archived_at, created_at, updated_at';
 
-const NO_STORE = { 'Cache-Control': 'no-store, private' } as const;
+export async function GET(request: Request) {
+  const auth = await requireApiUser();
+  if (!auth.ok) return auth.response;
+  const id = new URL(request.url).searchParams.get('id');
+  if (id && !isUuid(id)) return apiError('Invalid application identifier.', 400);
 
-/**
- * GET    /api/tracker  -> the signed-in user's tracked opportunities
- * POST   /api/tracker  -> move a card between stages
- * DELETE /api/tracker  -> remove a card
- *
- * Every handler resolves the user from the session and scopes the query by
- * their own id. No identifier from the request body is ever trusted as the
- * owner.
- */
+  try {
+    let query = auth.supabase.from('saved_jobs').select(COLUMNS).eq('user_id', auth.user.id).order('updated_at', { ascending: false });
+    if (id) query = query.eq('id', id);
+    const result = await withTimeout(query, 5000, 'Application tracker read').catch(() => null);
+    if (!result) return apiError('Your application tracker took too long to load.', 503);
+    if (result.error) return databaseApiError('Your application tracker is unavailable.', result.error);
+    const items = (result.data ?? []).map((row) => parseTrackedRow(row as Record<string, unknown>)).filter((row) => row !== null);
+    if (id && items.length === 0) return apiError('Application not found.', 404);
 
-async function getUser() {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  return { supabase, user };
-}
-
-export async function GET() {
-  const { supabase, user } = await getUser();
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: NO_STORE });
+    let history = [] as ReturnType<typeof parseApplicationEvent>[];
+    if (id && items[0]) {
+      const events = await withTimeout(auth.supabase.from('application_events').select('id, saved_job_id, from_stage, to_stage, note, created_at').eq('saved_job_id', id).eq('user_id', auth.user.id).order('created_at', { ascending: true }), 5000, 'Application history read').catch(() => null);
+      if (!events || events.error) return apiError('Application history is unavailable.', 503);
+      history = (events.data ?? []).map((row) => parseApplicationEvent(row as Record<string, unknown>));
+    }
+    return apiJson({ items, count: items.length, ...(id ? { history } : {}) });
+  } catch {
+    return apiError('Your application tracker is temporarily unavailable.', 503);
   }
-
-  const { data, error } = await supabase
-    .from('saved_jobs')
-    .select('id, job_url, job_data, stage, created_at, updated_at')
-    .eq('user_id', user.id)
-    .order('updated_at', { ascending: false });
-
-  if (error) {
-    // A read failure degrades to an honest empty tracker, not a 500: the page
-    // already has a zero state, and "Could not load tracker" rendered as a
-    // hard failure when the table was merely unreachable.
-    console.error('[tracker] read failed, serving an empty list:', error.message);
-    return NextResponse.json(
-      {
-        items: [],
-        count: 0,
-        degraded: true,
-        message: 'Your tracked items are temporarily unavailable. Try again in a moment.',
-      },
-      { headers: NO_STORE }
-    );
-  }
-
-  const items: TrackedOpportunity[] = (data ?? [])
-    .map((row) => parseTrackedRow(row as Record<string, unknown>))
-    .filter((row): row is TrackedOpportunity => row !== null);
-
-  return NextResponse.json({ items, count: items.length }, { headers: NO_STORE });
-}
-
-interface MoveBody {
-  id?: unknown;
-  stage?: unknown;
-  notes?: unknown;
 }
 
 export async function POST(request: Request) {
-  const { supabase, user } = await getUser();
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: NO_STORE });
+  const auth = await requireApiUser();
+  if (!auth.ok) return auth.response;
+  const parsed = await readJsonObject(request);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body;
+
+  if (typeof body.id === 'string') return updateApplication(body, auth.user.id, auth.supabase);
+  return createApplication(body, auth.user.id, auth.supabase);
+}
+
+async function createApplication(body: Record<string, unknown>, userId: string, supabase: Awaited<ReturnType<typeof requireApiUser>> extends infer T ? T extends { ok: true; supabase: infer S } ? S : never : never) {
+  const applicationUrl = sanitizeExternalUrl(body.application_url);
+  if (!applicationUrl) return apiError('A valid http(s) application_url is required.', 400);
+  const stage = body.stage ?? 'wishlist';
+  if (!isTrackerStage(stage)) return apiError('Invalid application stage.', 400);
+  const manual = body.manual === true;
+
+  let jobData: Record<string, unknown>;
+  let deadline: string | null = null;
+  if (manual) {
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (title.length < 1 || title.length > 200) return apiError('A manual application requires a title of 1–200 characters.', 400);
+    jobData = {
+      title,
+      organization: typeof body.organization === 'string' ? body.organization.trim().slice(0, 160) : null,
+      location: typeof body.location === 'string' ? body.location.trim().slice(0, 160) : null,
+      opportunity_type: null,
+      source: 'user_entered',
+    };
+  } else {
+    const found = await withTimeout(supabase.from('opportunities_cache').select('application_url, title, organization, location, opportunity_type, deadline, match_score').eq('application_url', applicationUrl).eq('record_kind', 'opportunity').eq('is_active', true).neq('verification_status', 'rejected').maybeSingle(), 5000, 'Opportunity save lookup').catch(() => null);
+    if (!found || found.error) return apiError('The opportunity could not be verified for saving.', 503);
+    if (!found.data) return apiError('This opportunity is not in the active catalog. Save it as a manual application instead.', 404);
+    const opportunity = found.data;
+    jobData = {
+      title: opportunity.title,
+      organization: opportunity.organization,
+      location: opportunity.location,
+      opportunity_type: opportunity.opportunity_type,
+      deadline: isIsoDate(opportunity.deadline) ? opportunity.deadline : null,
+      source: 'catalog',
+    };
+    deadline = isIsoDate(opportunity.deadline) ? opportunity.deadline : null;
   }
 
-  let body: MoveBody;
-  try {
-    body = (await request.json()) as MoveBody;
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400, headers: NO_STORE });
+  if (body.deadline !== undefined) {
+    if (body.deadline !== null && !isIsoDate(body.deadline)) return apiError('Deadline must be a real calendar date in YYYY-MM-DD format.', 400);
+    deadline = body.deadline as string | null;
   }
+  const appliedAt = parseOptionalTimestamp(body.applied_at, 'applied_at');
+  if (!appliedAt.ok) return appliedAt.response;
+  const progress = parseProgress(body.progress);
+  if (!progress.ok) return progress.response;
+  const priority = parsePriority(body.priority);
+  if (!priority.ok) return priority.response;
+  const notes = parseNotes(body.notes);
+  if (!notes.ok) return notes.response;
 
-  // Validate before touching the database. `saved_jobs.stage` has a CHECK
-  // constraint, but failing here gives a clear 400 instead of a constraint
-  // violation surfaced as a 500.
-  if (!isTrackerStage(body.stage)) {
-    return NextResponse.json(
-      { error: 'Invalid stage', allowed: ['wishlist', 'applied', 'interviewing', 'offer', 'accepted', 'rejected', 'withdrawn'] },
-      { status: 400, headers: NO_STORE }
-    );
+  const result = await withTimeout(supabase.from('saved_jobs').insert({
+    user_id: userId,
+    job_url: applicationUrl,
+    job_data: jobData,
+    stage,
+    notes: notes.value,
+    applied_at: appliedAt.value,
+    deadline,
+    progress: progress.value,
+    priority: priority.value,
+    next_action: parseNextAction(body.next_action),
+  }).select(COLUMNS).single(), 5000, 'Application save').catch(() => null);
+  if (!result) return apiError('Saving this application timed out.', 503);
+  if (result.error) {
+    if (result.error.code === '23505') {
+      const existing = await withTimeout(supabase.from('saved_jobs').select(COLUMNS).eq('user_id', userId).eq('job_url', applicationUrl).maybeSingle(), 5000, 'Existing application lookup').catch(() => null);
+      if (existing?.data) return apiJson({ item: parseTrackedRow(existing.data as Record<string, unknown>), existing: true });
+    }
+    return databaseApiError('This application could not be saved.', result.error);
   }
+  return apiJson({ item: parseTrackedRow(result.data as Record<string, unknown>), existing: false }, 201);
+}
 
-  if (typeof body.id !== 'string' || !body.id) {
-    return NextResponse.json({ error: 'Missing id' }, { status: 400, headers: NO_STORE });
+async function updateApplication(body: Record<string, unknown>, userId: string, supabase: Extract<Awaited<ReturnType<typeof requireApiUser>>, { ok: true }>['supabase']) {
+  if (!isUuid(body.id)) return apiError('Invalid application identifier.', 400);
+  const update: Record<string, unknown> = {};
+  if (body.stage !== undefined) {
+    if (!isTrackerStage(body.stage)) return apiError('Invalid application stage.', 400);
+    update.stage = body.stage;
   }
-
-  const update: Record<string, unknown> = { stage: body.stage };
-
-  // Notes live in job_data; merge rather than replace so opportunity metadata
-  // captured at save time survives a stage change.
-  if (typeof body.notes === 'string') {
-    const { data: existing } = await supabase
-      .from('saved_jobs')
-      .select('job_data')
-      .eq('id', body.id)
-      .eq('user_id', user.id)
-      .maybeSingle();
-
-    const jobData = (existing?.job_data ?? {}) as Record<string, unknown>;
-    update.job_data = { ...jobData, notes: body.notes.slice(0, 4000), stage: body.stage };
+  if (body.notes !== undefined) {
+    const notes = parseNotes(body.notes);
+    if (!notes.ok) return notes.response;
+    update.notes = notes.value;
   }
-
-  // The `.eq('user_id', user.id)` is the authorisation check: RLS also enforces
-  // it, but scoping explicitly means a mismatched id returns 404 rather than
-  // silently updating nothing.
-  const { data, error } = await supabase
-    .from('saved_jobs')
-    .update(update)
-    .eq('id', body.id)
-    .eq('user_id', user.id)
-    .select('id, job_url, job_data, stage, created_at, updated_at')
-    .maybeSingle();
-
-  if (error) {
-    const missingColumn = /column .* does not exist/i.test(error.message);
-    return NextResponse.json(
-      {
-        error: missingColumn
-          ? 'Tracker schema is out of date. Run supabase/migrations/20260926_hardening_passport_v2.sql'
-          : 'Could not update stage',
-        detail: error.message,
-      },
-      { status: missingColumn ? 503 : 500, headers: NO_STORE }
-    );
+  if (body.applied_at !== undefined) {
+    const appliedAt = parseOptionalTimestamp(body.applied_at, 'applied_at');
+    if (!appliedAt.ok) return appliedAt.response;
+    update.applied_at = appliedAt.value;
   }
-
-  if (!data) {
-    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE });
+  if (body.deadline !== undefined) {
+    if (body.deadline !== null && !isIsoDate(body.deadline)) return apiError('Deadline must be a real calendar date in YYYY-MM-DD format.', 400);
+    update.deadline = body.deadline;
   }
+  if (body.progress !== undefined) {
+    const progress = parseProgress(body.progress);
+    if (!progress.ok) return progress.response;
+    update.progress = progress.value;
+  }
+  if (body.priority !== undefined) {
+    const priority = parsePriority(body.priority);
+    if (!priority.ok) return priority.response;
+    update.priority = priority.value;
+  }
+  if (body.next_action !== undefined) update.next_action = parseNextAction(body.next_action);
+  if (body.archived !== undefined) {
+    if (typeof body.archived !== 'boolean') return apiError('archived must be a boolean.', 400);
+    update.archived_at = body.archived ? new Date().toISOString() : null;
+  }
+  if (Object.keys(update).length === 0) return apiError('No valid application fields were supplied.', 400);
 
-  return NextResponse.json(
-    { item: parseTrackedRow(data as Record<string, unknown>) },
-    { headers: NO_STORE }
-  );
+  const result = await withTimeout(supabase.from('saved_jobs').update(update).eq('id', body.id).eq('user_id', userId).select(COLUMNS).maybeSingle(), 5000, 'Application update').catch(() => null);
+  if (!result) return apiError('Updating this application timed out.', 503);
+  if (result.error) return databaseApiError('This application could not be updated.', result.error);
+  if (!result.data) return apiError('Application not found.', 404);
+  return apiJson({ item: parseTrackedRow(result.data as Record<string, unknown>) });
 }
 
 export async function DELETE(request: Request) {
-  const { supabase, user } = await getUser();
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: NO_STORE });
-  }
+  const auth = await requireApiUser();
+  if (!auth.ok) return auth.response;
+  const url = new URL(request.url);
+  const id = url.searchParams.get('id');
+  const jobUrl = sanitizeExternalUrl(url.searchParams.get('url'));
+  if (!id && !jobUrl) return apiError('Supply an application id or opportunity URL.', 400);
+  if (id && !isUuid(id)) return apiError('Invalid application identifier.', 400);
+  let query = auth.supabase.from('saved_jobs').delete({ count: 'exact' }).eq('user_id', auth.user.id);
+  query = id ? query.eq('id', id) : query.eq('job_url', jobUrl!);
+  const result = await withTimeout(query, 5000, 'Application removal').catch(() => null);
+  if (!result) return apiError('Removing this application timed out.', 503);
+  if (result.error) return databaseApiError('This application could not be removed.', result.error);
+  if (!result.count) return apiError('Application not found.', 404);
+  return apiJson({ removed: result.count });
+}
 
-  const id = new URL(request.url).searchParams.get('id');
-  if (!id) {
-    return NextResponse.json({ error: 'Missing id' }, { status: 400, headers: NO_STORE });
-  }
-
-  const { error, count } = await supabase
-    .from('saved_jobs')
-    .delete({ count: 'exact' })
-    .eq('id', id)
-    .eq('user_id', user.id);
-
-  if (error) {
-    return NextResponse.json({ error: 'Could not remove' }, { status: 500, headers: NO_STORE });
-  }
-  if (!count) {
-    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE });
-  }
-
-  return NextResponse.json({ removed: 1 }, { headers: NO_STORE });
+function parseOptionalTimestamp(value: unknown, field: string): { ok: true; value: string | null } | { ok: false; response: Response } {
+  if (value === undefined || value === null || value === '') return { ok: true, value: null };
+  if (typeof value !== 'string' || Number.isNaN(Date.parse(value)) || new Date(value).toISOString() === 'Invalid Date') return { ok: false, response: apiError(`${field} must be a valid ISO date/time.`, 400) };
+  return { ok: true, value: new Date(value).toISOString() };
+}
+function parseNotes(value: unknown): { ok: true; value: string } | { ok: false; response: Response } {
+  if (value === undefined) return { ok: true, value: '' };
+  if (typeof value !== 'string' || value.length > 4000) return { ok: false, response: apiError('Notes must be text of at most 4000 characters.', 400) };
+  return { ok: true, value: value.trim() };
+}
+function parseProgress(value: unknown): { ok: true; value: number } | { ok: false; response: Response } {
+  if (value === undefined) return { ok: true, value: 0 };
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 100) return { ok: false, response: apiError('Progress must be an integer from 0 to 100.', 400) };
+  return { ok: true, value };
+}
+function parsePriority(value: unknown): { ok: true; value: TrackerPriority } | { ok: false; response: Response } {
+  if (value === undefined) return { ok: true, value: 'normal' };
+  if (typeof value !== 'string' || !(TRACKER_PRIORITIES as readonly string[]).includes(value)) return { ok: false, response: apiError('Priority must be low, normal or high.', 400) };
+  return { ok: true, value: value as TrackerPriority };
+}
+function parseNextAction(value: unknown): string | null {
+  return typeof value === 'string' ? value.trim().slice(0, 500) || null : null;
 }

@@ -27,6 +27,38 @@ export interface ProfileRow {
   metadata: Record<string, unknown> | null;
 }
 
+export interface EligibilityProfileSubject {
+  skills: string[];
+  country: string | null;
+  nationality: string | null;
+  residency: string | null;
+  age: number | null;
+  educationLevel: string | null;
+  fieldOfStudy: string | null;
+  academicLevel: string | null;
+  yearsExperience: number | null;
+  fundingRequired: boolean | null;
+}
+
+export function buildEligibilitySubject(profile: ProfileRow): EligibilityProfileSubject {
+  const metadata = profile.metadata ?? {};
+  const stringValue = (value: unknown): string | null => typeof value === 'string' && value.trim() ? value.trim() : null;
+  const education = metadata.education && typeof metadata.education === 'object' && !Array.isArray(metadata.education)
+    ? metadata.education as Record<string, unknown> : {};
+  return {
+    skills: canonicalizeSkillList(profile.skills ?? []),
+    country: stringValue(profile.country),
+    nationality: stringValue(metadata.nationality),
+    residency: stringValue(metadata.residency),
+    age: typeof metadata.age === 'number' && Number.isFinite(metadata.age) ? metadata.age : null,
+    educationLevel: stringValue(education.level),
+    fieldOfStudy: stringValue(education.field),
+    academicLevel: stringValue(metadata.academic_level),
+    yearsExperience: yearsFromMetadata(metadata) ?? yearsFromLevel(metadata.experience_level),
+    fundingRequired: typeof metadata.funding_required === 'boolean' ? metadata.funding_required : null,
+  };
+}
+
 /** A subject whose skills are guaranteed present, after canonicalisation. */
 export type ResolvedSubject = MatchSubject & { skills: string[] };
 
@@ -117,6 +149,13 @@ export function buildSubject(profile: ProfileRow): ResolvedSubject {
     currentRole: profile.role,
     preferredLocations: preferences.locations,
     preferredTypes: preferences.opportunityTypes,
+    nationality: typeof metadata.nationality === 'string' ? metadata.nationality : null,
+    residency: typeof metadata.residency === 'string' ? metadata.residency : null,
+    age: typeof metadata.age === 'number' ? metadata.age : null,
+    educationLevel: metadata.education && typeof metadata.education === 'object' ? String((metadata.education as Record<string, unknown>).level ?? '') || null : null,
+    fieldOfStudy: metadata.education && typeof metadata.education === 'object' ? String((metadata.education as Record<string, unknown>).field ?? '') || null : null,
+    academicLevel: typeof metadata.academic_level === 'string' ? metadata.academic_level : null,
+    fundingRequired: typeof metadata.funding_required === 'boolean' ? metadata.funding_required : null,
   };
 }
 

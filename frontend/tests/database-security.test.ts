@@ -144,3 +144,27 @@ test('anonymous users cannot rewrite the opportunity catalog', async () => {
     await assert.rejects(() => harness.query(`update public.opportunities_cache set verification_status='high' where source_platform='registry'`), /permission denied|row-level security/i);
   });
 });
+
+test('catalog migration supports unknown locations, source separation and dedupe fingerprints', async () => {
+  await harness.query(`insert into public.opportunities_cache(application_url, source_url, title, organization, location, opportunity_type, record_kind, dedupe_fingerprint) values ('https://apply.example.test/1','https://source.example.test/1','Actual role','Actual Org',null,'fellowships','opportunity','fingerprint-1')`);
+  const row = await harness.query(`select source_url, location, dedupe_fingerprint from public.opportunities_cache where application_url='https://apply.example.test/1'`);
+  assert.deepEqual(row.rows[0], { source_url: 'https://source.example.test/1', location: null, dedupe_fingerprint: 'fingerprint-1' });
+});
+
+test('match persistence is self-only, bounded and requires active opportunities', async () => {
+  await harness.query(`insert into public.opportunities_cache(application_url, title, organization, location, opportunity_type, record_kind, is_active) values ('https://active.example.test/1','Active role','Active Org','Nigeria','fellowships','opportunity',true)`);
+  const payload = [{ opportunity_url: 'https://active.example.test/1', score: 88, matched_skills: ['Research'], skill_gap: [], breakdown: { skills: 60, location: 20, goals: 8, experience: 0 }, explanation: 'Alignment only', requirement_summary: { checks: [], decision: 'needs_verification', eligibilityVerified: false } }];
+  await harness.asUser(PERSON, async () => {
+    const saved = await harness.query('select public.replace_own_matches($1) as count', [JSON.stringify(payload)]);
+    assert.equal(saved.rows[0].count, 1);
+    const rows = await harness.query('select score, engine_version, requirement_summary from public.user_opportunity_matches');
+    assert.equal(rows.rows.length, 1);
+    assert.equal(rows.rows[0].engine_version, 'requirements-v2');
+    assert.equal((rows.rows[0].requirement_summary as Record<string, unknown>).eligibilityVerified, false);
+  });
+  await harness.asUser(PERSON_2, async () => {
+    const rows = await harness.query('select * from public.user_opportunity_matches');
+    assert.equal(rows.rows.length, 0);
+  });
+  await assert.rejects(() => harness.asUser(PERSON, () => harness.query('select public.replace_own_matches($1)', [JSON.stringify([{ ...payload[0], opportunity_url: 'https://missing.example.test/no' }])])), /not active/i);
+});

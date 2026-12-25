@@ -117,25 +117,26 @@ test('scoreSkills reports a per-category breakdown', () => {
 // Location
 // ---------------------------------------------------------------------------
 
-test('scoreLocation awards full marks to fully remote roles', () => {
+test('scoreLocation does not treat remote as universally accessible', () => {
   for (const loc of ['Remote', 'Global / Remote', 'Worldwide', 'Anywhere', 'Distributed']) {
-    assert.equal(scoreLocation(loc, { country: 'Nigeria' }), SCORE_WEIGHTS.location, loc);
+    assert.equal(scoreLocation(loc, { country: 'Nigeria' }), 14, loc);
   }
+  assert.equal(scoreLocation('Remote', { country: 'Nigeria', preferredLocations: ['Remote'] }), 20);
 });
 
 test('scoreLocation rewards same-country and African regional roles', () => {
   assert.equal(scoreLocation('Lagos, Nigeria', { country: 'Nigeria' }), 18);
-  assert.equal(scoreLocation('Remote — Africa', { country: 'Kenya' }), 20); // remote wins
+  assert.equal(scoreLocation('Remote — Africa', { country: 'Kenya' }), 18); // regional evidence, not unrestricted access
   assert.equal(scoreLocation('Nairobi, Kenya', { country: 'Kenya' }), 18);
   assert.equal(scoreLocation('Accra, Ghana', { country: 'Nigeria' }), 14); // cross-African
   assert.equal(scoreLocation('Hybrid — London', { country: 'Nigeria' }), 12);
   assert.equal(scoreLocation('San Francisco, CA', { country: 'Nigeria' }), 0);
 });
 
-test('scoreLocation is safe with null/empty input', () => {
-  assert.equal(scoreLocation(null, { country: 'Nigeria' }), 0);
-  assert.equal(scoreLocation('', { country: 'Nigeria' }), 0);
-  assert.equal(scoreLocation(undefined as unknown as string, {}), 0);
+test('scoreLocation is neutral when location is unknown', () => {
+  assert.equal(scoreLocation(null, { country: 'Nigeria' }), 10);
+  assert.equal(scoreLocation('', { country: 'Nigeria' }), 10);
+  assert.equal(scoreLocation(undefined as unknown as string, {}), 10);
 });
 
 // ---------------------------------------------------------------------------
@@ -219,11 +220,11 @@ test('calculateMatch produces a bounded score with a complete breakdown', () => 
   assert.ok(result.score >= 0 && result.score <= 100);
   assert.deepEqual(result.breakdown, {
     skills: 60,
-    location: 20,
+    location: 14,
     goals: 10,
     experience: 10,
   });
-  assert.equal(result.score, 100);
+  assert.equal(result.score, 94);
   assert.deepEqual(result.gap, []);
   assert.ok(result.explanation.length > 0);
   assert.ok(result.reasons.length >= 3);
@@ -250,7 +251,7 @@ test('calculateMatch is deterministic', () => {
 test('calculateMatch degrades gracefully on a sparse opportunity', () => {
   const result = calculateMatch({ title: 'Something', location: null }, {});
   assert.ok(result.score >= 0 && result.score <= 100);
-  assert.ok(result.explanation.includes('no specific skills'));
+  assert.ok(result.explanation.includes('Skill requirements are not stated'));
   assert.deepEqual(result.gap, []);
   assert.equal(result.breakdown.skills, 0);
 });
@@ -297,6 +298,7 @@ test('matchResultFromStored rebuilds what was actually persisted', () => {
     explanation: 'Strong match',
   });
 
+  assert.ok(result);
   assert.equal(result.score, 87);
   assert.deepEqual(result.matched, ['React', 'TypeScript']);
   assert.deepEqual(result.gap, ['GraphQL']);
@@ -308,25 +310,26 @@ test('matchResultFromStored does not invent byCategory or reasons', () => {
   // Neither field is written to user_opportunity_matches, so a synthesised
   // value would render as if it had been computed. Empty is the honest answer.
   const result = matchResultFromStored({ score: 50, breakdown: {} });
+  assert.ok(result);
   assert.deepEqual(result.byCategory, {});
   assert.deepEqual(result.reasons, []);
 });
 
 test('matchResultFromStored tolerates a half-written row', () => {
-  const result = matchResultFromStored({ score: null, matched_skills: 'nope', breakdown: { skills: 12 } });
-  assert.equal(result.score, 0);
+  const result = matchResultFromStored({ score: 50, matched_skills: 'nope', breakdown: { skills: 12 } });
+  assert.ok(result);
   assert.deepEqual(result.matched, []);
-  // Missing factors fall back to the weight ceiling, not NaN, so the score bars
-  // render instead of collapsing to zero-width.
+  // Missing factors are zero, not full-credit defaults that inflate display.
   assert.equal(result.breakdown.skills, 12);
-  assert.equal(result.breakdown.location, 20);
+  assert.equal(result.breakdown.location, 0);
   assert.equal(result.explanation, '');
+  assert.equal(matchResultFromStored({ score: null }), null);
 });
 
 test('matchResultFromStored clamps an out-of-range stored score', () => {
-  assert.equal(matchResultFromStored({ score: 140 }).score, 100);
-  assert.equal(matchResultFromStored({ score: -20 }).score, 0);
-  assert.equal(matchResultFromStored({ score: Number.NaN }).score, 0);
+  assert.equal(matchResultFromStored({ score: 140 })?.score, 100);
+  assert.equal(matchResultFromStored({ score: -20 })?.score, 0);
+  assert.equal(matchResultFromStored({ score: Number.NaN }), null);
 });
 
 test('a persisted match renders the same as a freshly computed one', () => {
@@ -343,8 +346,46 @@ test('a persisted match renders the same as a freshly computed one', () => {
   });
 
   // The detail page must not show a different number from the dashboard.
+  assert.ok(stored);
   assert.equal(stored.score, computed.score);
   assert.deepEqual(stored.breakdown, computed.breakdown);
   assert.deepEqual(stored.matched, computed.matched);
   assert.deepEqual(stored.gap, computed.gap);
+});
+test('calculateMatch carries requirement checks without claiming verified eligibility', () => {
+  const result = calculateMatch({
+    title: 'African Research Fellowship',
+    location: 'Remote — Africa',
+    opportunity_type: 'fellowships',
+    deadline: '2026-12-31',
+    requirements: { nationalities: ['Nigeria'], minimumAge: 18, maximumAge: 35, educationLevels: ['Bachelor'] },
+  }, {
+    skills: ['Research'], country: 'Nigeria', nationality: 'Nigeria', age: 25,
+    educationLevel: 'Bachelor', goals: ['Fellowship'],
+  });
+  assert.ok(result.requirementAssessment);
+  assert.equal(result.requirementAssessment.eligibilityVerified, false);
+  assert.equal(result.requirementAssessment.checks.find((check) => check.key === 'nationality')?.status, 'satisfied');
+  assert.equal(result.requirementAssessment.checks.find((check) => check.key === 'age')?.status, 'satisfied');
+  assert.ok(result.explanation.toLowerCase().includes('not verified eligibility') || result.explanation.toLowerCase().includes('not an eligibility guarantee') || result.explanation.toLowerCase().includes('requirements still need confirmation'));
+});
+
+test('calculateMatch reports unmet and missing stated requirements separately', () => {
+  const result = calculateMatch({
+    title: 'Grant', deadline: '2020-01-01', requirements: { nationalities: ['Kenya'], fieldsOfStudy: ['Engineering'] },
+  }, { skills: [], country: 'Nigeria', nationality: 'Nigeria', age: null });
+  const assessment = result.requirementAssessment;
+  assert.ok(assessment);
+  assert.equal(assessment.decision, 'requirements_not_met');
+  assert.equal(assessment.checks.find((check) => check.key === 'nationality')?.status, 'not_met');
+  assert.equal(assessment.checks.find((check) => check.key === 'field')?.status, 'missing');
+  assert.equal(assessment.checks.find((check) => check.key === 'deadline')?.status, 'not_met');
+});
+
+test('remote and unstated skills never create guaranteed-access language', () => {
+  const result = calculateMatch({ title: 'Role', location: 'Remote', opportunity_type: 'jobs_remote' }, { skills: [], country: 'Nigeria' });
+  const text = `${result.explanation} ${result.reasons.join(' ')}`.toLowerCase();
+  assert.equal(text.includes('open to anyone'), false);
+  assert.equal(text.includes('location is not a barrier'), false);
+  assert.equal(text.includes('above 80%'), false);
 });

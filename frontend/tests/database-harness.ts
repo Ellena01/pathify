@@ -12,6 +12,9 @@ const migrations = [
   'migrations/20260927_sync_ingest_columns.sql',
   'migrations/20260928_two_universes_connections.sql',
   'migrations/20261225_security_application_navigator.sql',
+  'migrations/20261225_catalog_sources_work_modes.sql',
+  'migrations/20261225_match_persistence_rpc.sql',
+  'migrations/20261225_opportunity_dedupe_fingerprint.sql',
 ];
 
 export type TestDatabase = Awaited<ReturnType<typeof createTestDatabase>>;

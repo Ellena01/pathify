@@ -26,6 +26,8 @@
  */
 
 import { resolveSkills, type ResolvedSkill } from './taxonomy';
+import { assessRequirements, type EligibilityAssessment } from './requirements';
+import { parseRequirements } from './opportunities';
 
 // ---------------------------------------------------------------------------
 // Catalog hygiene
@@ -104,6 +106,7 @@ export interface MatchResult {
   explanation: string;
   /** One line per factor, for the "Why you match" panel. */
   reasons: string[];
+  requirementAssessment: EligibilityAssessment | null;
 }
 
 /**
@@ -126,23 +129,26 @@ export function matchResultFromStored(row: {
   skill_gap?: unknown;
   breakdown?: unknown;
   explanation?: unknown;
-}): MatchResult {
+  requirement_summary?: unknown;
+}): MatchResult | null {
   const strings = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
 
-  const breakdown = (row.breakdown ?? {}) as MatchBreakdown;
+  if (typeof row.score !== 'number' || !Number.isFinite(row.score)) return null;
+  const breakdown = (row.breakdown ?? {}) as Partial<MatchBreakdown>;
+  const requirementSummary = row.requirement_summary && typeof row.requirement_summary === 'object' && !Array.isArray(row.requirement_summary)
+    && Array.isArray((row.requirement_summary as Record<string, unknown>).checks)
+    ? row.requirement_summary as EligibilityAssessment : null;
 
   return {
-    score: typeof row.score === 'number' && Number.isFinite(row.score)
-      ? Math.max(0, Math.min(100, Math.round(row.score)))
-      : 0,
+    score: Math.max(0, Math.min(100, Math.round(row.score))),
     matched: strings(row.matched_skills),
     gap: strings(row.skill_gap),
     breakdown: {
-      skills: numberOr(breakdown?.skills, 60),
-      location: numberOr(breakdown?.location, 20),
-      goals: numberOr(breakdown?.goals, 10),
-      experience: numberOr(breakdown?.experience, 10),
+      skills: numberOr(breakdown?.skills, 0),
+      location: numberOr(breakdown?.location, 0),
+      goals: numberOr(breakdown?.goals, 0),
+      experience: numberOr(breakdown?.experience, 0),
     },
     // Never persisted. An empty object is the honest value; a synthesised
     // breakdown would render as if it had been computed.
@@ -151,6 +157,7 @@ export function matchResultFromStored(row: {
     // Never persisted either — the digest and the detail panel derive their own
     // copy from the breakdown.
     reasons: [],
+    requirementAssessment: requirementSummary,
   };
 }
 
@@ -169,6 +176,13 @@ export interface MatchSubject {
   currentRole?: string | null;
   preferredLocations?: readonly string[] | null;
   preferredTypes?: readonly string[] | null;
+  nationality?: string | null;
+  residency?: string | null;
+  age?: number | null;
+  educationLevel?: string | null;
+  fieldOfStudy?: string | null;
+  academicLevel?: string | null;
+  fundingRequired?: boolean | null;
 }
 
 export interface MatchTarget {
@@ -178,6 +192,8 @@ export interface MatchTarget {
   opportunity_type?: string | null;
   skills_required?: unknown;
   deadline?: string | null;
+  requirements?: unknown;
+  work_mode?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -285,11 +301,15 @@ export function scoreLocation(oppLocation: string | null | undefined, subject: M
   const loc = norm(oppLocation);
   const max = SCORE_WEIGHTS.location;
 
-  if (!loc) return 0;
+  if (!loc) return Math.round(max * 0.5);
 
-  // Fully remote is universally accessible — the single strongest signal in an
-  // African-first, globally-remote product.
-  if (REMOTE_MARKERS.some((k) => loc.includes(k))) return max;
+  // Remote is a work mode, not proof that every nationality/residency can apply.
+  if (REMOTE_MARKERS.some((k) => loc.includes(k))) {
+    const prefs = (subject.preferredLocations ?? []).map(norm).filter(Boolean);
+    if (prefs.some((pref) => loc.includes(pref) || pref.includes(loc))) return max;
+    if (loc.includes('africa') && AFRICAN_MARKERS.some((marker) => norm(subject.country).includes(marker))) return 18;
+    return Math.round(max * 0.7);
+  }
 
   // Explicitly user-preferred location.
   const prefs = (subject.preferredLocations ?? []).map(norm).filter(Boolean);
@@ -325,7 +345,7 @@ export function scoreGoals(oppType: unknown, subject: MatchSubject): number {
 
   // An explicit type preference is a stronger signal than free-text goals.
   if (preferredTypes.includes(type)) return max;
-  if (goals.length === 0) return Math.round(max * 0.5); // neutral, not punitive
+  if (goals.length === 0) return Math.round(max * 0.5); // unknown is neutral, not a mismatch
 
   const aligned = TYPE_GOAL_MAP[type];
   const hit = aligned.some((a) => goals.some((g) => g.includes(a) || a.includes(g)));
@@ -369,10 +389,7 @@ export function scoreExperience(oppTitle: string | null, subject: MatchSubject):
   // No seniority signal in the title — stay out of the way.
   if (!need) return Math.round(max * 0.8);
 
-  if (years === null) {
-    // No data: fall back to the old title-only behaviour rather than guessing.
-    return need.label === 'entry' ? max : need.label === 'leadership' ? Math.round(max * 0.5) : Math.round(max * 0.8);
-  }
+  if (years === null) return Math.round(max * 0.5);
 
   // Over-qualified is penalised less than under-qualified: being senior for an
   // entry role is a weaker mismatch than being junior for a senior one.
@@ -510,15 +527,15 @@ export function calculateMatch(target: MatchTarget, subject: MatchSubject): Matc
       ? `You have ${skillMatch.matched.length} of ${required.length} required ${pluralize(required.length, 'skill')} (${skillMatch.matched.slice(0, 3).join(', ')}).`
       : required.length > 0
         ? `None of the ${required.length} required skills are on your passport yet.`
-        : 'No specific skills listed — open to anyone.'
+        : 'The source does not list skill requirements; review the original listing rather than assuming it is open to everyone.'
   );
 
   if (locationComponent === SCORE_WEIGHTS.location) {
-    reasons.push('Fully remote, so location is not a barrier.');
+    reasons.push('The listing describes remote work. Residency, nationality and time-zone eligibility still need source confirmation.');
   } else if (locationComponent >= 18) {
     reasons.push(`Based in ${target.location}, matching your country.`);
   } else if (locationComponent >= 14) {
-    reasons.push(`Regional role (${target.location}) — open across African markets.`);
+    reasons.push(`Regional listing (${target.location}) aligns with an African location in your profile; confirm eligible countries at the source.`);
   } else if (locationComponent >= 12) {
     reasons.push(`Hybrid arrangement in ${target.location}.`);
   } else if (target.location) {
@@ -530,23 +547,41 @@ export function calculateMatch(target: MatchTarget, subject: MatchSubject): Matc
   }
 
   if (skillMatch.gap.length > 0 && skillMatch.gap.length <= 3) {
-    reasons.push(`Learning ${skillMatch.gap.join(', ')} would push this above 80%.`);
+    reasons.push(`Developing ${skillMatch.gap.join(', ')} would improve skill alignment; no score outcome is guaranteed.`);
   } else if (skillMatch.gap.length > 3) {
     reasons.push(`${skillMatch.gap.length} skills to build — start with ${skillMatch.gap.slice(0, 2).join(' and ')}.`);
   }
 
   let explanation: string;
   if (required.length === 0) {
-    explanation = 'Open application — no specific skills listed, so your fit depends mostly on location and goals.';
+    explanation = 'Skill requirements are not stated. This score uses the available location, goal and experience signals only; check the source for actual eligibility.';
   } else if (score >= 80) {
-    explanation = `Excellent fit. You cover ${skillMatch.matched.length} of ${required.length} skills and the ${typeLabel.toLowerCase()} aligns with your goals.`;
+    explanation = `High profile alignment: you list ${skillMatch.matched.length} of ${required.length} stated skills. This is not verified eligibility.`;
   } else if (score >= 60) {
-    explanation = `Strong match. ${skillMatch.matched.length} of ${required.length} skills align${skillMatch.gap.length ? `, and closing the gap on ${skillMatch.gap.slice(0, 2).join(' and ')} would push you higher` : ''}.`;
+    explanation = `Strong profile alignment. ${skillMatch.matched.length} of ${required.length} stated skills align${skillMatch.gap.length ? `; consider developing ${skillMatch.gap.slice(0, 2).join(' and ')}` : ''}. Requirements still need confirmation.`;
   } else if (score >= 40) {
-    explanation = `Growing match. ${skillMatch.matched.length} ${pluralize(skillMatch.matched.length, 'skill')} align; ${skillMatch.gap.length} to develop for a stronger fit.`;
+    explanation = `Partial profile alignment. ${skillMatch.matched.length} ${pluralize(skillMatch.matched.length, 'skill')} align and ${skillMatch.gap.length} stated skills are not on your profile.`;
   } else {
-    explanation = `Early-stage match. Building ${skillMatch.gap.slice(0, 3).join(', ') || 'a few core skills'} would meaningfully improve your fit.`;
+    explanation = `Low profile alignment based on available data. Building ${skillMatch.gap.slice(0, 3).join(', ') || 'profile evidence'} may improve alignment, but eligibility is assessed separately.`;
   }
+
+  const requirementAssessment = assessRequirements(
+    { requirements: parseRequirements(target.requirements), deadline: typeof target.deadline === 'string' ? target.deadline : null },
+    {
+      skills: owned.map((skill) => skill.canonical),
+      country: subject.country ?? null,
+      nationality: subject.nationality ?? null,
+      residency: subject.residency ?? null,
+      age: subject.age ?? null,
+      educationLevel: subject.educationLevel ?? null,
+      fieldOfStudy: subject.fieldOfStudy ?? null,
+      academicLevel: subject.academicLevel ?? null,
+      yearsExperience: subject.yearsExperience ?? null,
+      fundingRequired: subject.fundingRequired ?? null,
+    }
+  );
+
+  explanation = `${explanation} This is profile alignment, not an eligibility guarantee.`;
 
   return {
     score,
@@ -561,6 +596,7 @@ export function calculateMatch(target: MatchTarget, subject: MatchSubject): Matc
     byCategory: skillMatch.byCategory,
     explanation,
     reasons,
+    requirementAssessment,
   };
 }
 

@@ -103,11 +103,13 @@ test('normalizeItem rejects a record with no URL at all', () => {
 test('normalizeItem accepts http(s) and rewrites the source_domain from the host', () => {
   const { row, rejected } = normalizeItem({
     title: 'Senior Backend Engineer',
+    organization: 'Example Engineering',
+    opportunity_type: 'jobs_remote',
     application_url: 'https://boards.example.com/jobs/42?utm_source=x',
     skills_required: ['Python', 'PostgreSQL'],
   });
   assert.equal(rejected, null);
-  assert.equal(row.organization, 'boards.example.com', 'organization falls back to the hostname');
+  assert.equal(row.organization, 'Example Engineering');
   assert.equal(row.source_domain, 'boards.example.com');
   assert.equal(row.opportunity_type, 'jobs_remote');
   assert.equal(row.verification_status, 'review_recommended');
@@ -115,20 +117,22 @@ test('normalizeItem accepts http(s) and rewrites the source_domain from the host
 });
 
 test('normalizeItem normalises opportunity_type rather than trusting the scraper', () => {
-  const snake = normalizeItem({ application_url: 'https://a.test/1', opportunity_type: 'fellowships' });
+  const snake = normalizeItem({ title: 'Research Fellowship', organization: 'A Foundation', application_url: 'https://a.test/1', opportunity_type: 'fellowships' });
   assert.equal(snake.row.opportunity_type, 'fellowships');
 
-  const human = normalizeItem({ application_url: 'https://a.test/2', opportunity_type: 'Remote Job' });
-  assert.equal(human.row.opportunity_type, 'jobs_remote', 'unknown spellings fall back, never reach the enum check');
+  const human = normalizeItem({ title: 'Remote Engineer', organization: 'A Company', application_url: 'https://a.test/2', opportunity_type: 'Remote Job' });
+  assert.equal(human.rejected, 'missing_or_invalid_opportunity_type', 'unknown spellings are rejected rather than reclassified');
 
-  const hostile = normalizeItem({ application_url: 'https://a.test/3', opportunity_type: "'; DROP TABLE--" });
-  assert.equal(hostile.row.opportunity_type, 'jobs_remote');
+  const hostile = normalizeItem({ title: 'Engineer', organization: 'A Company', application_url: 'https://a.test/3', opportunity_type: "'; DROP TABLE--" });
+  assert.equal(hostile.rejected, 'missing_or_invalid_opportunity_type');
 });
 
 test('normalizeItem bounds raw_data so a huge payload is not replicated to browsers', () => {
   const huge = normalizeItem({
     application_url: 'https://a.test/big',
     title: 'Big',
+    organization: 'Example Org',
+    opportunity_type: 'jobs_remote',
     blob: 'x'.repeat(40_000),
   });
   const raw = huge.row.raw_data as Record<string, unknown>;
@@ -142,7 +146,7 @@ test('normalizeItem bounds raw_data so a huge payload is not replicated to brows
 });
 
 test('normalizeItem does not let a null match_score masquerade as 0', () => {
-  const { row } = normalizeItem({ application_url: 'https://a.test/5', match_score: '94' });
+  const { row } = normalizeItem({ title: 'Engineer', organization: 'Example Org', opportunity_type: 'jobs_remote', application_url: 'https://a.test/5', match_score: '94' });
   assert.equal(row.match_score, null, 'a string score is junk, not a score');
 });
 
@@ -249,4 +253,29 @@ test('DEFAULT_QUERIES cover the Ghana/Kenya presets and the EU/US hiring markets
   for (const needle of ['ghana', 'kenya', 'london', 'europe', 'united states']) {
     assert.ok(text.includes(needle), `expected a default query mentioning ${needle}`);
   }
+});
+
+test('isoDate rejects impossible calendar dates', () => {
+  assert.equal(isoDate('2026-02-31'), null);
+  assert.equal(isoDate('2025-02-29'), null);
+  assert.equal(isoDate('2028-02-29'), '2028-02-29');
+});
+
+test('normalizeItem rejects fabricated identity fields and invalid deadlines', () => {
+  const base = { application_url: 'https://a.test/job', title: 'Engineer', organization: 'Example Org', opportunity_type: 'jobs_remote' };
+  assert.equal(normalizeItem({ ...base, title: '' }).rejected, 'missing_or_invalid_title');
+  assert.equal(normalizeItem({ ...base, organization: '' }).rejected, 'missing_or_invalid_organization');
+  assert.equal(normalizeItem({ ...base, opportunity_type: '' }).rejected, 'missing_or_invalid_opportunity_type');
+  assert.equal(normalizeItem({ ...base, deadline: '2026-02-31' }).rejected, 'invalid_deadline');
+  assert.equal(normalizeItem({ ...base, source_url: 'javascript:alert(1)' }).rejected, 'unsafe_source_url');
+});
+
+test('normalizeItem separates source and destination URLs and keeps unknown facts unknown', () => {
+  const result = normalizeItem({ application_url: 'https://apply.example.com/42', source_url: 'https://board.example.com/listing/42', title: 'Research Role', organization: 'Research Org', opportunity_type: 'fellowships' });
+  assert.equal(result.rejected, null);
+  assert.equal(result.row.application_url, 'https://apply.example.com/42');
+  assert.equal(result.row.source_url, 'https://board.example.com/listing/42');
+  assert.equal(result.row.location, null);
+  assert.equal(result.row.record_kind, 'opportunity');
+  assert.equal(result.row.canonical_url, 'https://apply.example.com/42');
 });

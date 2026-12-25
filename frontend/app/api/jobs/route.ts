@@ -1,138 +1,75 @@
 import { NextResponse } from 'next/server';
-import { createClient as createSupabaseServerClient } from '@/utils/supabase/server';
-import { isVisibleListing } from '@/lib/matching';
-import { FALLBACK_CATALOG } from '@/lib/fallback-catalog';
+import { createClient } from '@/utils/supabase/server';
+import { getSupabasePublicConfig } from '@/utils/supabase/config';
+import { withTimeout } from '@/lib/http';
+import { apiError, databaseApiError } from '@/lib/api';
+import { isTimeoutError } from '@/lib/http';
+import {
+  normalizeOpportunity,
+  parseCatalogQuery,
+  safeSearchPattern,
+  type CatalogResponse,
+} from '@/lib/opportunities';
 
-// Server-only env — never expose token to browser
-const APIFY_TOKEN = process.env.APIFY_TOKEN;
-const APIFY_DATASET_ID = process.env.APIFY_DATASET_ID || '7vWfQxcWXaL9qJShK';
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const SUPABASE_ANON = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+export const runtime = 'nodejs';
 
-const CATALOG_LIMIT = 200;
+const COLUMNS = 'application_url, source_url, canonical_url, title, organization, location, opportunity_type, work_mode, skills_required, verification_status, discovered_at, first_seen_at, deadline, amount, description, source_domain, source_platform, requirements, last_checked_at, is_active, record_kind';
 
-/**
- * GET /api/jobs — the public, browsable opportunity catalog.
- *
- * Read-only by construction: this route never writes. Only `/api/sync`
- * (service_role) may write to `opportunities_cache`.
- *
- * ## This route never fails
- *
- * It answers with an array and status 200 in every state, because the catalog
- * is the first thing the dashboard and the opportunities page render: a 500 or
- * an empty array there shows up to the user as "Pathify is broken". The four
- * rungs it tries, in order:
- *
- *   1. `opportunities_cache` with full hygiene filters
- *      (`is_active`, `verification_status != 'rejected'`)
- *   2. the same table with only the columns `schema.sql` guarantees — the
- *      hygiene columns arrive in later migrations, and an unmigrated database
- *      would otherwise reject the query outright instead of degrading
- *   3. the live Apify dataset, when a token is configured and reachable
- *   4. `lib/fallback-catalog.ts` — the seeded registry rows held in code
- *
- * Each rung logs why it was skipped, so a degraded response is diagnosable
- * without a user report. The old route answered 500 from rung 3 whenever the
- * token was missing or Apify was down, which is exactly the state a demo hits.
- */
-
-function getApifyDatasetUrl(): string | null {
-  if (!APIFY_TOKEN) return null;
-  return `https://api.apify.com/v2/datasets/${APIFY_DATASET_ID}/items`;
-}
-
-/** Rung 1: the cache as it is meant to be read. */
-async function readCacheFull(): Promise<unknown[] | null> {
-  const supabase = await createSupabaseServerClient();
-  const { data, error } = await supabase
-    .from('opportunities_cache')
-    .select('*')
-    .eq('is_active', true)
-    .neq('verification_status', 'rejected')
-    .order('discovered_at', { ascending: false })
-    .limit(CATALOG_LIMIT);
-
-  if (error) throw new Error(error.message);
-  return data ?? [];
-}
-
-/**
- * Rung 2: the cache before the hygiene migration.
- *
- * Selecting only the columns `schema.sql` declares keeps a database that has
- * run `schema.sql` but none of the migrations serving a real feed. Ordering by
- * `discovered_at`, which is also core, rather than by a column that may not
- * exist yet.
- */
-async function readCacheCore(): Promise<unknown[] | null> {
-  const supabase = await createSupabaseServerClient();
-  const { data, error } = await supabase
-    .from('opportunities_cache')
-    .select(
-      'application_url, title, organization, location, opportunity_type, skills_required, verification_status, source_domain, deadline, discovered_at'
-    )
-    .order('discovered_at', { ascending: false })
-    .limit(CATALOG_LIMIT);
-
-  if (error) throw new Error(error.message);
-  return data ?? [];
-}
-
-/** Rung 3: the live scraper dataset, when there is one to read. */
-async function readApifyDataset(): Promise<unknown[] | null> {
-  const apifyUrl = getApifyDatasetUrl();
-  if (!apifyUrl) return null;
-
-  const response = await fetch(apifyUrl, {
-    headers: { Authorization: `Bearer ${APIFY_TOKEN}` },
-    next: { revalidate: 60 },
-  });
-  if (!response.ok) throw new Error(`Apify responded with status ${response.status}`);
-
-  const data: unknown = await response.json();
-  if (!Array.isArray(data)) return null;
-
-  // Actor output predates the `is_active` / moderation columns, so an absent
-  // value is treated as visible rather than silently emptying the feed.
-  return data.filter(isVisibleListing).slice(0, CATALOG_LIMIT);
-}
-
-export async function GET() {
-  const reasons: string[] = [];
-
-  if (SUPABASE_URL && SUPABASE_ANON) {
-    for (const [label, read] of [
-      ['cache(full)', readCacheFull],
-      ['cache(core)', readCacheCore],
-    ] as const) {
-      try {
-        const rows = await read();
-        if (rows && rows.length > 0) return NextResponse.json(rows);
-        reasons.push(`${label}: empty`);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        console.warn(`[jobs] ${label} failed, trying the next source:`, detail);
-        reasons.push(`${label}: ${detail}`);
-      }
-    }
-  } else {
-    reasons.push('cache: NEXT_PUBLIC_SUPABASE_URL/ANON_KEY not set');
+export async function GET(request: Request) {
+  const parsed = parseCatalogQuery(new URL(request.url).searchParams);
+  if (!parsed.ok) return apiError(parsed.error, 400);
+  const query = parsed.value;
+  if (!getSupabasePublicConfig()) {
+    return apiError('The opportunity catalog is not configured. No opportunities are being substituted.', 503);
   }
 
   try {
-    const rows = await readApifyDataset();
-    if (rows && rows.length > 0) return NextResponse.json(rows);
-    reasons.push(rows ? 'apify: empty' : 'apify: APIFY_TOKEN not configured');
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    console.warn('[jobs] apify dataset failed, serving the built-in catalog:', detail);
-    reasons.push(`apify: ${detail}`);
-  }
+    const supabase = await createClient();
+    let requestQuery = supabase
+      .from('opportunities_cache')
+      .select(COLUMNS, { count: 'exact' })
+      .eq('record_kind', 'opportunity')
+      .eq('is_active', true)
+      .neq('verification_status', 'rejected');
 
-  // Every live source is gone. Ship the seeded registry rows rather than an
-  // empty feed — the catalog is what the dashboard, the opportunities page and
-  // the org shortlist all read.
-  console.warn('[jobs] serving lib/fallback-catalog.ts:', reasons.join(' | '));
-  return NextResponse.json(FALLBACK_CATALOG.slice(0, CATALOG_LIMIT));
+    if (!query.includeExpired) {
+      const today = new Date().toISOString().slice(0, 10);
+      requestQuery = requestQuery.or(`deadline.is.null,deadline.gte.${today}`);
+    }
+    if (query.q) {
+      const pattern = safeSearchPattern(query.q);
+      requestQuery = requestQuery.or(`title.ilike.${pattern},organization.ilike.${pattern},location.ilike.${pattern},description.ilike.${pattern}`);
+    }
+    if (query.type) requestQuery = requestQuery.eq('opportunity_type', query.type);
+    if (query.location) requestQuery = requestQuery.ilike('location', safeSearchPattern(query.location));
+    if (query.workMode) requestQuery = requestQuery.eq('work_mode', query.workMode);
+    if (query.skill) requestQuery = requestQuery.contains('skills_required', [query.skill]);
+
+    if (query.sort === 'deadline') {
+      requestQuery = requestQuery.order('deadline', { ascending: true, nullsFirst: false }).order('first_seen_at', { ascending: false });
+    } else if (query.sort === 'title') {
+      requestQuery = requestQuery.order('title', { ascending: true });
+    } else {
+      requestQuery = requestQuery.order('first_seen_at', { ascending: false, nullsFirst: false }).order('discovered_at', { ascending: false });
+    }
+
+    const from = (query.page - 1) * query.pageSize;
+    const result = await withTimeout(requestQuery.range(from, from + query.pageSize - 1), 6000, 'Opportunity catalog read').catch(() => null);
+    if (!result) return apiError('The opportunity catalog took too long to respond. Please try again.', 503);
+    if (result.error) return databaseApiError('The opportunity catalog is unavailable.', result.error);
+
+    const items = (result.data ?? []).map((row) => normalizeOpportunity(row as Record<string, unknown>)).filter((row) => row !== null);
+    const total = result.count ?? items.length;
+    const response: CatalogResponse = {
+      items,
+      pagination: { page: query.page, pageSize: query.pageSize, total, totalPages: Math.ceil(total / query.pageSize) },
+      filters: query,
+      source: 'supabase',
+    };
+    return NextResponse.json(response, { headers: { 'Cache-Control': 'public, max-age=30, stale-while-revalidate=60' } });
+  } catch (error) {
+    if (isTimeoutError(error)) return apiError('The opportunity catalog timed out.', 503);
+    console.error('[jobs] catalog read failed', error instanceof Error ? error.message : 'unknown error');
+    return apiError('The opportunity catalog is temporarily unavailable. Please try again.', 503);
+  }
 }

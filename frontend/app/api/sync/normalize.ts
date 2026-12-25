@@ -210,6 +210,8 @@ export function isoDate(value: unknown): string | null {
   const month = Number(m);
   const day = Number(d);
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const candidate = new Date(Date.UTC(Number(y), month - 1, day));
+  if (candidate.getUTCFullYear() !== Number(y) || candidate.getUTCMonth() !== month - 1 || candidate.getUTCDate() !== day) return null;
   return `${y}-${m}-${d}`;
 }
 
@@ -290,6 +292,16 @@ export function fuzzyDedupeKey(input: {
   return `${org}:${type}:${fingerprint}`;
 }
 
+/** Stronger cross-source key: unlike the legacy fuzzy helper, distinct
+ * locations and deadlines remain distinct vacancies. */
+export function strongDedupeKey(input: { title?: unknown; organization?: unknown; opportunity_type?: unknown; location?: unknown; deadline?: unknown }): string | null {
+  const base = fuzzyDedupeKey(input);
+  if (!base) return null;
+  const location = str(input.location, 120).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const deadline = str(input.deadline, 20);
+  return `${base}:${location || 'unknown'}:${deadline || 'none'}`;
+}
+
 // ---------------------------------------------------------------------------
 // Record normalisation
 // ---------------------------------------------------------------------------
@@ -306,84 +318,84 @@ export interface NormalizedRow {
  * record cannot fail the entire sync.
  */
 export function normalizeItem(item: Record<string, unknown>): NormalizedRow {
-  const rawUrl =
+  const rawApplicationUrl =
     (typeof item.application_url === 'string' && item.application_url) ||
-    (typeof item.url === 'string' && item.url) ||
+    (typeof item.apply_url === 'string' && item.apply_url) ||
     '';
+  const applicationUrl = sanitizeExternalUrl(rawApplicationUrl);
+  if (!applicationUrl) return { row: {}, rejected: 'missing_or_unsafe_application_url' };
 
-  const applicationUrl = sanitizeExternalUrl(rawUrl);
-  if (!applicationUrl) {
-    return { row: {}, rejected: 'missing_or_unsafe_application_url' };
-  }
+  const rawSourceUrl =
+    (typeof item.source_url === 'string' && item.source_url) ||
+    (typeof item.url === 'string' && item.url) || applicationUrl;
+  const sourceUrl = sanitizeExternalUrl(rawSourceUrl);
+  if (!sourceUrl) return { row: {}, rejected: 'unsafe_source_url' };
 
-  let hostname: string | null = null;
-  try {
-    hostname = new URL(applicationUrl).hostname;
-  } catch {
-    return { row: {}, rejected: 'unparseable_application_url' };
-  }
-
-  const title = str(item.title, 200) || 'Untitled Opportunity';
+  const title = str(item.title, 200);
+  if (title.length < 2) return { row: {}, rejected: 'missing_or_invalid_title' };
+  const organization = str(item.organization, 120) || str(item.company, 120);
+  if (organization.length < 2) return { row: {}, rejected: 'missing_or_invalid_organization' };
 
   const oppTypeRaw = str(item.opportunity_type, 60);
-  const oppType = VALID_OPPORTUNITY_TYPES.has(oppTypeRaw) ? oppTypeRaw : 'jobs_remote';
+  if (!VALID_OPPORTUNITY_TYPES.has(oppTypeRaw)) return { row: {}, rejected: 'missing_or_invalid_opportunity_type' };
+  const oppType = oppTypeRaw;
+  const location = str(item.location, 120) || null;
+  const workModeRaw = str(item.work_mode, 20);
+  const workMode = ['remote', 'hybrid', 'onsite', 'online'].includes(workModeRaw)
+    ? workModeRaw
+    : oppType === 'jobs_remote' ? 'remote' : oppType === 'jobs_hybrid' ? 'hybrid' : oppType === 'jobs_onsite' ? 'onsite' : 'unknown';
 
   const verificationRaw = str(item.verification_status, 40);
-  const verificationStatus = VALID_VERIFICATION.has(verificationRaw)
-    ? verificationRaw
-    : 'review_recommended';
+  const verificationStatus = VALID_VERIFICATION.has(verificationRaw) ? verificationRaw : 'review_recommended';
+  const score = typeof item.match_score === 'number' && Number.isFinite(item.match_score)
+    ? Math.max(0, Math.min(100, Math.round(item.match_score))) : null;
+  const deadline = isoDate(item.deadline);
+  if (item.deadline && !deadline) return { row: {}, rejected: 'invalid_deadline' };
 
-  // The actor's `match_score` is computed against whoever ran the scrape, so it
-  // is NOT this user's fit. It is kept only as a weak sort hint for the admin
-  // queue; the real per-user score is written by /api/match.
-  const score =
-    typeof item.match_score === 'number' && Number.isFinite(item.match_score)
-      ? Math.max(0, Math.min(100, Math.round(item.match_score)))
-      : null;
-
-  // Keep raw_data bounded — it is replicated to every browser that lists
-  // opportunities, so an unbounded blob is a bandwidth and privacy problem.
   let rawData: unknown = item;
   const serialized = JSON.stringify(item);
   if (serialized && serialized.length > MAX_RAW_DATA_BYTES) {
-    rawData = { _truncated: true, _originalBytes: serialized.length, title, application_url: applicationUrl };
+    rawData = { _truncated: true, _originalBytes: serialized.length, title, application_url: applicationUrl, source_url: sourceUrl };
   }
-
   const skillsRequired = asStringArray(item.skills_required);
-  const organization = str(item.organization, 120) || str(item.company, 120) || hostname;
+  let sourceDomain: string | null = null;
+  try { sourceDomain = new URL(sourceUrl).hostname; } catch { /* validated above */ }
+  const now = new Date().toISOString();
+  const requirements = item.requirements && typeof item.requirements === 'object' && !Array.isArray(item.requirements) ? item.requirements : {};
+  const expired = Boolean(deadline && deadline < now.slice(0, 10));
+  const explicitInactive = item.is_active === false || item.closed === true || item.expired === true;
 
   return {
     row: {
       application_url: applicationUrl,
+      source_url: sourceUrl,
+      canonical_url: dedupeKey(applicationUrl),
+      dedupe_fingerprint: strongDedupeKey({ title, organization, opportunity_type: oppType, location, deadline }),
+      source_listing_id: str(item.source_listing_id ?? item.listing_id ?? item.id, 160) || null,
+      record_kind: 'opportunity',
       title,
       organization,
-      location: str(item.location, 120) || 'Global / Remote',
+      location,
       opportunity_type: oppType,
+      work_mode: workMode,
       skills_required: skillsRequired,
+      requirements,
       verification_status: verificationStatus,
-      discovered_at: isoDate(item.discovered_at) ?? new Date().toISOString().slice(0, 10),
+      discovered_at: isoDate(item.discovered_at) ?? now.slice(0, 10),
+      first_seen_at: now,
       match_score: score,
       matched_skills: asStringArray(item.matched_skills),
       skill_gap: asStringArray(item.skill_gap),
-      source_domain: hostname,
-      deadline: isoDate(item.deadline),
-      amount: str(item.amount, 80) || null,
-      // Bounded summary from the actor. Read by the detail page, so it needs to
-      // be a real column — it used to exist only inside the `raw_data` blob,
-      // which the detail view deliberately does not select.
-      description: str(item.description, 800) || null,
-      // Which platform surface produced this row, so the admin source-health
-      // breakdown is attributable to a discovery surface and not just a host.
-      source_platform: str(item.source_platform ?? item.discovery_source, 40) || null,
-      // The `site:`-scoped query that surfaced this listing. Provenance, so a
-      // bad query is diagnosable without re-running the crawl.
+      source_domain: sourceDomain,
+      deadline,
+      amount: str(item.amount, 100) || null,
+      description: str(item.description, 4000) || null,
+      source_platform: str(item.source_platform ?? item.discovery_source, 80) || null,
       discovery_query: str(item.discovery_query, 200) || null,
       raw_data: rawData,
-      // `synced_at` is "last time this row was written" and is rewritten on
-      // every upsert. The alert digest filters on it, which made every listing
-      // look brand new every single day. `first_seen_at` is immutable per row
-      // and is what "new to you" must be computed from.
-      synced_at: new Date().toISOString(),
+      is_active: !expired && !explicitInactive && verificationStatus !== 'rejected',
+      last_checked_at: now,
+      synced_at: now,
     },
     rejected: null,
   };
