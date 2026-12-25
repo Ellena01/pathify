@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "alias": ["pathify-iq.vercel.app"],
+  "alias": ["pathify-iq"],
   "github": {
     "autoAlias": true
   }
