@@ -1,0 +1,43 @@
+name: Production diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      production_url:
+        description: Public production URL
+        required: true
+        default: https://pathify-iq.vercel.app
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect public production responses
+        env:
+          PRODUCTION_URL: ${{ inputs.production_url }}
+        run: |
+          set +e
+          for path in /login /signup /api/auth/status /auth/status; do
+            echo "===== ${PRODUCTION_URL}${path} ====="
+            curl --http1.1 --silent --show-error --max-time 45 \
+              --header 'Cache-Control: no-cache' \
+              --dump-header /tmp/response-headers \
+              --output /tmp/response-body \
+              "${PRODUCTION_URL}${path}?diagnostics=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            status=$?
+            echo "curl_exit=${status}"
+            sed -n '1,60p' /tmp/response-headers
+            echo '--- body ---'
+            head -c 4000 /tmp/response-body
+            echo
+          done
+          echo '===== New main production deployment ====='
+          curl --http1.1 --silent --show-error --max-time 45 \
+            --dump-header /tmp/new-headers --output /tmp/new-body \
+            'https://pathify-ir5qy9pt1-logic6.vercel.app/api/auth/status?diagnostics='${GITHUB_RUN_ID}
+          sed -n '1,60p' /tmp/new-headers
+          head -c 4000 /tmp/new-body
+          echo
