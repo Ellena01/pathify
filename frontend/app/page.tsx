@@ -6,8 +6,6 @@ import {
   Search, CheckCircle2, Shield, Users, Target, Layers,
   ArrowRight, Compass, MessageSquare, CheckSquare, ExternalLink
 } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
-import type { User } from '@supabase/supabase-js';
 
 type PreviewJob = {
   id?: string | number;
@@ -45,19 +43,21 @@ const STEPS = [
 ];
 
 export default function HomePage() {
-  const [authUser, setAuthUser] = useState<User | null>(null);
   const [preview, setPreview] = useState<PreviewJob[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const supabase = createClient();
 
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => setAuthUser(data.user));
-    fetch('/api/jobs')
-      .then(r => r.json())
+    const controller = new AbortController();
+    fetch('/api/jobs', { signal: controller.signal })
+      .then(r => r.ok ? r.json() : [])
       .then(d => {
         if (Array.isArray(d)) setPreview(d.slice(0, 3));
       })
-      .catch(() => {});
+      .catch(() => {
+        // The public catalog remains browsable if its preview is unavailable.
+        // An empty catalog is shown, never fabricated listings.
+      });
+    return () => controller.abort();
   }, []);
 
   const handleSearch = () => {
@@ -99,29 +99,24 @@ export default function HomePage() {
             >
               Opportunities
             </Link>
-            {authUser ? (
-              <Link
-                href="/dashboard"
-                className="rounded-lg border border-white/10 bg-white/5 px-4 py-2 font-medium text-white transition-colors hover:border-violet-500/40"
-              >
-                Dashboard
-              </Link>
-            ) : (
-              <>
-                <Link
-                  href="/login"
-                  className="rounded-lg px-3 py-2 text-zinc-400 transition-colors hover:text-white"
-                >
-                  Log in
-                </Link>
-                <Link
-                  href="/signup"
-                  className="rounded-lg border border-white/10 bg-white/5 px-4 py-2 font-medium text-white transition-colors hover:border-violet-500/40"
-                >
-                  Join
-                </Link>
-              </>
-            )}
+            <Link
+              href="/dashboard"
+              className="rounded-lg border border-white/10 bg-white/5 px-4 py-2 font-medium text-white transition-colors hover:border-violet-500/40"
+            >
+              Dashboard
+            </Link>
+            <Link
+              href="/login"
+              className="rounded-lg px-3 py-2 text-zinc-400 transition-colors hover:text-white"
+            >
+              Log in
+            </Link>
+            <Link
+              href="/signup"
+              className="rounded-lg border border-white/10 bg-white/5 px-4 py-2 font-medium text-white transition-colors hover:border-violet-500/40"
+            >
+              Join
+            </Link>
           </nav>
         </div>
       </header>

@@ -4,7 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, ArrowRight, Building2, User } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { createOptionalClient } from '@/utils/supabase/client';
 
 const COUNTRIES = ['Nigeria','Kenya','Ghana','Rwanda','South Africa','Ethiopia','Egypt','Morocco','Senegal','Uganda','Tanzania','Cameroon','Zambia','Zimbabwe','Botswana','Benin','Global / Remote'];
 
@@ -35,7 +35,7 @@ export default function SignupPage() {
   const [loading, setLoading] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const supabase = createClient();
+  const supabase = createOptionalClient();
   const router = useRouter();
 
   const selectedRole = ROLE_OPTIONS.find(r => r.id === role);
@@ -45,6 +45,11 @@ export default function SignupPage() {
     setLoading(true);
     setErrorMsg(null);
     setInfoMsg(null);
+    if (!supabase) {
+      setErrorMsg('Authentication is not configured for this deployment. Please contact the administrator.');
+      setLoading(false);
+      return;
+    }
 
     try {
       const { data, error } = await supabase.auth.signUp({

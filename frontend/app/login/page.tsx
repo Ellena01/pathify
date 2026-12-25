@@ -4,7 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ArrowRight } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
+import { createOptionalClient } from '@/utils/supabase/client';
 import { accountTypeFromUserMetadata, resolvePostAuthPath } from '@/lib/universe';
 
 export default function LoginPage() {
@@ -13,12 +13,17 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const router = useRouter();
-  const supabase = createClient();
+  const supabase = createOptionalClient();
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setErrorMsg(null);
+    if (!supabase) {
+      setErrorMsg('Authentication is not configured for this deployment. Please contact the administrator.');
+      setLoading(false);
+      return;
+    }
     try {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       setLoading(false);

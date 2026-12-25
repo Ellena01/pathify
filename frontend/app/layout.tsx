@@ -1,36 +1,30 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
-
 export const metadata: Metadata = {
-  title: "Pathify — Opportunity Intelligence by Pathfinder Labs",
+  title: {
+    default: "Pathify — Opportunity Intelligence by Pathfinder Labs",
+    template: "%s · Pathify",
+  },
   description: "Find jobs, fellowships, hackathons and funding matched to your skills — from trusted sources, scored for you. African-first, globally connected.",
+  applicationName: "Pathify",
 };
 
-export const viewport = {
+export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
   themeColor: "#09090b",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html
-      lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} antialiased`}
-    >
-      <body className="min-h-screen flex flex-col" style={{ paddingTop: 'env(safe-area-inset-top)' } as any}>{children}</body>
+    <html lang="en" className="antialiased">
+      <body className="min-h-screen flex flex-col" style={{ paddingTop: 'env(safe-area-inset-top)' }}>
+        {children}
+      </body>
     </html>
   );
 }
