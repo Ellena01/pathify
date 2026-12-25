@@ -48,3 +48,5 @@ jobs:
           gh issue create --repo "$GITHUB_REPOSITORY" \
             --title "Production diagnostic ${GITHUB_RUN_ID}" \
             --body-file /tmp/production-diagnostic-report.txt
+
+# Auth and database readiness probe enabled.
