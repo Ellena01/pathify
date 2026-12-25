@@ -1,6 +1,9 @@
 name: Production diagnostics
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/production-diagnostics.yml']
   workflow_dispatch:
     inputs:
       production_url:
@@ -17,7 +20,7 @@ jobs:
     steps:
       - name: Inspect public production responses
         env:
-          PRODUCTION_URL: ${{ inputs.production_url }}
+          PRODUCTION_URL: ${{ inputs.production_url || 'https://pathify-iq.vercel.app' }}
         run: |
           set +e
           for path in /login /signup /api/auth/status /auth/status; do
