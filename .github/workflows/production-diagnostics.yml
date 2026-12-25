@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   diagnose:
@@ -21,26 +22,61 @@ jobs:
       - name: Inspect public production responses
         env:
           PRODUCTION_URL: ${{ inputs.production_url || 'https://pathify-iq.vercel.app' }}
+          VERCEL_TOKEN_PRESENT: ${{ secrets.VERCEL_TOKEN != '' }}
+          VERCEL_ORG_ID_PRESENT: ${{ secrets.VERCEL_ORG_ID != '' }}
+          VERCEL_PROJECT_ID_PRESENT: ${{ secrets.VERCEL_PROJECT_ID != '' }}
+          SUPABASE_ACCESS_TOKEN_PRESENT: ${{ secrets.SUPABASE_ACCESS_TOKEN != '' }}
+          SUPABASE_PROJECT_REF_PRESENT: ${{ secrets.SUPABASE_PROJECT_REF != '' }}
+          SUPABASE_DB_URL_PRESENT: ${{ secrets.SUPABASE_DB_URL != '' || secrets.DATABASE_URL != '' }}
         run: |
           set +e
-          for path in /login /signup /api/auth/status /auth/status; do
-            echo "===== ${PRODUCTION_URL}${path} ====="
-            curl --http1.1 --silent --show-error --max-time 45 \
-              --header 'Cache-Control: no-cache' \
-              --dump-header /tmp/response-headers \
-              --output /tmp/response-body \
-              "${PRODUCTION_URL}${path}?diagnostics=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            status=$?
-            echo "curl_exit=${status}"
-            sed -n '1,60p' /tmp/response-headers
-            echo '--- body ---'
-            head -c 4000 /tmp/response-body
+          report=/tmp/production-diagnostic-report.txt
+          {
+            echo "Production diagnostics run: ${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}"
+            echo "UTC: $(date -u +%FT%TZ)"
+            echo "Target: ${PRODUCTION_URL}"
+            echo "GitHub secret availability (values never printed):"
+            echo "VERCEL_TOKEN=${VERCEL_TOKEN_PRESENT}"
+            echo "VERCEL_ORG_ID=${VERCEL_ORG_ID_PRESENT}"
+            echo "VERCEL_PROJECT_ID=${VERCEL_PROJECT_ID_PRESENT}"
+            echo "SUPABASE_ACCESS_TOKEN=${SUPABASE_ACCESS_TOKEN_PRESENT}"
+            echo "SUPABASE_PROJECT_REF=${SUPABASE_PROJECT_REF_PRESENT}"
+            echo "SUPABASE_DB_URL_OR_DATABASE_URL=${SUPABASE_DB_URL_PRESENT}"
             echo
-          done
-          echo '===== New main production deployment ====='
-          curl --http1.1 --silent --show-error --max-time 45 \
-            --dump-header /tmp/new-headers --output /tmp/new-body \
-            'https://pathify-ir5qy9pt1-logic6.vercel.app/api/auth/status?diagnostics='${GITHUB_RUN_ID}
-          sed -n '1,60p' /tmp/new-headers
-          head -c 4000 /tmp/new-body
-          echo
+            for path in /login /signup /api/auth/status /auth/status; do
+              echo "===== ${PRODUCTION_URL}${path} ====="
+              curl --http1.1 --silent --show-error --max-time 45 \
+                --header 'Cache-Control: no-cache' \
+                --dump-header /tmp/response-headers \
+                --output /tmp/response-body \
+                "${PRODUCTION_URL}${path}?diagnostics=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+              echo "curl_exit=$?"
+              sed -n '1,60p' /tmp/response-headers
+              echo '--- body ---'
+              head -c 4000 /tmp/response-body
+              echo
+            done
+            echo '===== New main production deployment ====='
+            curl --http1.1 --silent --show-error --max-time 45 \
+              --dump-header /tmp/new-headers --output /tmp/new-body \
+              'https://pathify-ir5qy9pt1-logic6.vercel.app/api/auth/status?diagnostics='${GITHUB_RUN_ID}
+            echo "curl_exit=$?"
+            sed -n '1,60p' /tmp/new-headers
+            echo '--- body ---'
+            head -c 4000 /tmp/new-body
+            echo
+          } > "$report" 2>&1
+          cat "$report"
+      - name: Publish diagnostic artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-diagnostic-${{ github.run_id }}
+          path: /tmp/production-diagnostic-report.txt
+          if-no-files-found: error
+      - name: Publish non-secret report as an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Production diagnostic ${GITHUB_RUN_ID}" \
+            --body-file /tmp/production-diagnostic-report.txt
