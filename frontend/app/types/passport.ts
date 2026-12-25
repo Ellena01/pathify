@@ -33,6 +33,22 @@ export interface CertificationItem {
   year: string;
 }
 
+export interface AchievementItem {
+  id: string;
+  title: string;
+  organization?: string;
+  date?: string;
+  description?: string;
+}
+
+export interface MilestoneItem {
+  id: string;
+  title: string;
+  description?: string;
+  completed: boolean;
+  completedAt?: string;
+}
+
 export interface OpportunityPreferences {
   workMode?: string[]; // e.g. ['remote', 'hybrid', 'onsite']
   locations?: string[];
@@ -58,6 +74,13 @@ export interface PassportMetadata {
   experience_level?: string;
   /** Selected during the individual onboarding domain step. */
   domain?: string;
+  achievements?: AchievementItem[];
+  milestones?: MilestoneItem[];
+  nationality?: string;
+  residency?: string;
+  age?: number | null;
+  academic_level?: string;
+  funding_required?: boolean;
 }
 
 export interface CanonicalPassport {
@@ -73,6 +96,8 @@ export interface CanonicalPassport {
   is_passport_public: boolean;
   passport_issued_at: string | null;
   onboarding_completed: boolean;
+  alert_opt_in?: boolean;
+  alert_threshold?: number;
   metadata: PassportMetadata;
   /** ISO-2 jurisdiction tag derived from country, e.g. NG. */
   jurisdiction?: string | null;

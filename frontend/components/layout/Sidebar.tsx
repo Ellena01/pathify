@@ -2,10 +2,10 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { LogOut, ChevronLeft, ChevronRight, Shield, Building2 } from 'lucide-react';
 import { useUserStore } from '@/app/store';
-import { createClient } from '@/utils/supabase/client';
+import { useBrowserSupabase } from '@/lib/auth/use-browser-client';
+import { signOutBrowser, signedOutLoginPath } from '@/lib/auth/sign-out';
 import { calculateProfileCompleteness } from '@/app/types/passport';
 import { useSidebar } from './SidebarContext';
 import { NavGroup } from '../navigation/NavGroup';
@@ -23,8 +23,9 @@ interface SidebarProps {
 }
 
 export function Sidebar({ onCloseMobile }: SidebarProps) {
-  const router = useRouter();
-  const supabase = createClient();
+  const { configurationMessage } = useBrowserSupabase();
+  const [signingOut, setSigningOut] = React.useState(false);
+  const [signOutError, setSignOutError] = React.useState('');
   const user = useUserStore();
   const { isSidebarCollapsed, toggleCollapse } = useSidebar();
   const isAdmin = user.isAdmin;
@@ -33,10 +34,15 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
   const groups = navGroupsFor(universe);
 
   const handleSignOut = async () => {
-    await supabase.auth.signOut();
-    user.reset();
-    router.push('/login');
-    router.refresh();
+    if (signingOut) return;
+    setSigningOut(true); setSignOutError('');
+    try {
+      const result = await signOutBrowser('local');
+      window.location.assign(signedOutLoginPath(result));
+    } catch (cause) {
+      setSignOutError(cause instanceof Error ? cause.message : configurationMessage ?? 'Sign-out could not be completed.');
+      setSigningOut(false);
+    }
   };
 
   const completeness = calculateProfileCompleteness(user);
@@ -205,6 +211,7 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
         )}
 
         {/* User Card & Sign Out */}
+        {signOutError && !isSidebarCollapsed && <p role="alert" className="text-xs leading-relaxed text-red-300">{signOutError}</p>}
         <div
           className={`flex items-center pt-1 ${
             isSidebarCollapsed ? 'justify-center' : 'justify-between px-2'

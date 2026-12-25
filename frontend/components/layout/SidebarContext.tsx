@@ -20,14 +20,15 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 
   // Restore collapsed preference from localStorage on desktop
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem('pathify_sidebar_collapsed');
-      if (stored !== null) {
-        setIsSidebarCollapsed(stored === 'true');
+    const frame = window.requestAnimationFrame(() => {
+      try {
+        const stored = localStorage.getItem('pathify_sidebar_collapsed');
+        if (stored !== null) setIsSidebarCollapsed(stored === 'true');
+      } catch {
+        // Ignore localStorage errors.
       }
-    } catch {
-      // Ignore localStorage errors
-    }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   const toggleSidebar = () => setIsSidebarOpen((prev) => !prev);

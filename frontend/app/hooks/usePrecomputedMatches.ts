@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MatchBreakdown } from '@/lib/matching';
+import type { EligibilityAssessment } from '@/lib/requirements';
 
 /**
  * Client access to the server-computed match table.
@@ -32,6 +33,7 @@ export interface MatchPayload {
   gap: string[];
   breakdown: MatchBreakdown;
   explanation: string;
+  requirementAssessment?: EligibilityAssessment | null;
 }
 
 export interface MatchedOpportunity {
@@ -80,7 +82,8 @@ function normalizeMatches(raw: unknown): MatchedOpportunity[] {
     if (typeof row.application_url !== 'string' || !row.application_url) continue;
 
     const rawMatch = row.match && typeof row.match === 'object' ? (row.match as Record<string, unknown>) : {};
-    const score = typeof rawMatch.score === 'number' && Number.isFinite(rawMatch.score) ? rawMatch.score : 0;
+    const score = typeof rawMatch.score === 'number' && Number.isFinite(rawMatch.score) ? rawMatch.score : null;
+    if (score === null) continue;
     const list = (value: unknown): string[] =>
       Array.isArray(value)
         ? value.filter((item): item is string => typeof item === 'string' && item.length > 0)
@@ -97,6 +100,7 @@ function normalizeMatches(raw: unknown): MatchedOpportunity[] {
             ? (rawMatch.breakdown as MatchBreakdown)
             : ({} as MatchBreakdown),
         explanation: typeof rawMatch.explanation === 'string' ? rawMatch.explanation : '',
+        requirementAssessment: rawMatch.requirementAssessment && typeof rawMatch.requirementAssessment === 'object' ? rawMatch.requirementAssessment as EligibilityAssessment : null,
       },
     } as MatchedOpportunity);
   }

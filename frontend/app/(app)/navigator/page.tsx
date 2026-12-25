@@ -1,336 +1,88 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import {
-  Sparkles, Send, ExternalLink, Bookmark, ArrowLeft,
-  User, Loader2, Search, Zap, Globe, Target,
-  ChevronRight, RefreshCw, CheckCircle2
-} from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
-import { useUserStore } from '@/app/store';
-import { getOpportunityKey } from '@/app/utils/score';
+import { Bot, Loader2, MessageSquare, Plus, Send, Sparkles, Trash2, User } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
+import { OpportunityCard } from '@/components/opportunities/OpportunityCard';
+import { apiRequest } from '@/lib/client-api';
+import type { NavigatorOpportunity } from '@/lib/navigator';
+import type { TrackedOpportunity } from '@/lib/tracker';
 
-interface Message {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  opportunities?: any[];
-  model?: string;
-  loading?: boolean;
-}
-
-const SUGGESTIONS = [
-  'Find remote fellowships for Nigerian developers',
-  'Best hackathons for React engineers',
-  'Machine learning grants in Africa',
-  'Internships for UI/UX designers in Lagos',
-  'Remote jobs requiring Python and FastAPI',
-  'Scholarships for African tech students',
-];
+interface Conversation { id: string; title: string; updated_at: string }
+interface ChatMessage { id: string; role: 'user' | 'assistant'; content: string; opportunities?: NavigatorOpportunity[]; model?: string | null; created_at?: string }
+interface SendResponse { conversationId: string; message: ChatMessage; opportunities: NavigatorOpportunity[]; mode: 'gemini' | 'catalog-search'; warning?: string }
+const suggestions = ['Remote fellowships for Nigerian developers', 'React internships in Africa', 'Machine learning grants', 'Python remote jobs'];
 
 export default function NavigatorPage() {
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-  const [savedJobs, setSavedJobs] = useState<string[]>([]);
-  const [authUser, setAuthUser] = useState<any>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [saveToast, setSaveToast] = useState('');
-
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const supabase = createClient();
-  const { name, skills: userSkills, country, goals, hydrate } = useUserStore();
-
-  useEffect(() => {
-    const init = async () => {
-      try {
-        const { data: { user } } = await supabase.auth.getUser();
-        setAuthUser(user);
-        if (user) {
-          const { data: profile } = await supabase.from('user_profiles').select('*').eq('id', user.id).single();
-          if (profile) {
-            hydrate({
-              name: profile.name || user.user_metadata?.name || user.email?.split('@')[0] || 'User',
-              role: profile.role || 'Software Engineer',
-              country: profile.country || 'Nigeria',
-              skills: profile.skills || ['React', 'TypeScript'],
-              goals: profile.goals || ['Remote Job', 'Fellowship'],
-            });
-          }
-          const { data: saves } = await supabase.from('saved_jobs').select('job_url').eq('user_id', user.id);
-          if (saves) setSavedJobs(saves.map((r: any) => r.job_url));
-        }
-      } catch (e) {
-        console.warn('Auth init error:', e);
-      } finally {
-        setAuthLoading(false);
-      }
-    };
-    init();
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const [warning, setWarning] = useState('');
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
+  const [savedUrls, setSavedUrls] = useState<Set<string>>(new Set());
+  const [savingUrl, setSavingUrl] = useState('');
+  const [notice, setNotice] = useState('');
+  const endRef = useRef<HTMLDivElement>(null);
+  const loadConversations = useCallback(async () => {
+    setLoading(true); setError('');
+    try { const body = await apiRequest<{ conversations: Conversation[]; aiConfigured: boolean }>('/api/navigator'); setConversations(body.conversations ?? []); setAiConfigured(body.aiConfigured); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Navigator history could not be loaded.'); }
+    finally { setLoading(false); }
   }, []);
-
+  const loadSaves = useCallback(async () => { try { const body = await apiRequest<{ items: TrackedOpportunity[] }>('/api/tracker'); setSavedUrls(new Set((body.items ?? []).map((item) => item.jobUrl))); } catch { /* Saves remain optional; the main screen displays its own failure. */ } }, []);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
-
-  const sendMessage = async (query?: string) => {
-    const q = (query ?? input).trim();
-    if (!q || isLoading) return;
-    setInput('');
-
-    const userMsg: Message = { id: Date.now().toString(), role: 'user', content: q };
-    const loadingMsg: Message = { id: (Date.now() + 1).toString(), role: 'assistant', content: '', loading: true };
-    setMessages(prev => [...prev, userMsg, loadingMsg]);
-    setIsLoading(true);
-
-    try {
-      const res = await fetch('/api/navigator', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: q,
-          userSkills: userSkills || [],
-          userCountry: country || 'Nigeria',
-          userGoals: goals || ['Remote Job', 'Fellowship'],
-        }),
-      });
-      const data = await res.json();
-      const assistantMsg: Message = {
-        id: (Date.now() + 2).toString(),
-        role: 'assistant',
-        content: data.explanation || 'Here are the best matches I found for you.',
-        opportunities: data.opportunities || [],
-        model: data.model,
-      };
-      setMessages(prev => prev.map(m => m.loading ? assistantMsg : m));
-    } catch {
-      setMessages(prev => prev.map(m => m.loading ? { ...m, loading: false, content: 'Unable to reach Navigator service. Please try again.' } : m));
-    } finally {
-      setIsLoading(false);
-      inputRef.current?.focus();
-    }
+    const timer = window.setTimeout(() => { void loadConversations(); void loadSaves(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadConversations, loadSaves]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, sending]);
+  const openConversation = async (id: string) => {
+    if (sending) return; setLoading(true); setError('');
+    try { const body = await apiRequest<{ conversation: Conversation; messages: ChatMessage[] }>(`/api/navigator?conversationId=${encodeURIComponent(id)}`); setConversationId(id); setMessages(body.messages ?? []); setWarning(''); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Conversation could not be loaded.'); }
+    finally { setLoading(false); }
   };
-
-  const saveOpportunity = async (opp: any) => {
-    if (!authUser) {
-      setSaveToast('Sign in to save opportunities');
-      setTimeout(() => setSaveToast(''), 2500);
-      return;
-    }
-    const jobKey = getOpportunityKey(opp);
-    if (savedJobs.includes(jobKey)) return;
-    try {
-      await supabase.from('saved_jobs').insert({ user_id: authUser.id, job_url: jobKey, job_data: { ...opp, stage: 'wishlist' } });
-      setSavedJobs(prev => [...prev, jobKey]);
-      setSaveToast(`Saved "${opp.title}" to tracker`);
-      setTimeout(() => setSaveToast(''), 2500);
-    } catch (e) { console.warn('Save failed:', e); }
+  const newConversation = () => { if (sending) return; setConversationId(null); setMessages([]); setInput(''); setError(''); setWarning(''); };
+  const removeConversation = async (id: string) => {
+    if (sending || !window.confirm('Delete this conversation and all its messages?')) return;
+    try { await apiRequest(`/api/navigator?conversationId=${encodeURIComponent(id)}`, { method: 'DELETE' }); setConversations((items) => items.filter((item) => item.id !== id)); if (id === conversationId) newConversation(); setNotice('Conversation deleted.'); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Conversation could not be deleted.'); }
   };
-
-  const clearChat = () => { setMessages([]); setInput(''); inputRef.current?.focus(); };
-
-  return (
-      <PageHeader
-        title="AI Opportunity Navigator"
-        subtitle="Interactive opportunity discovery powered by Gemini 2.5 Flash"
-      >
-
-      <div className="max-w-4xl mx-auto flex flex-col min-h-[calc(100vh-12rem)] space-y-4">
-        {/* Profile Context Banner & Reset */}
-        <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3 flex-wrap">
-            <span className="flex items-center gap-1.5 text-white font-medium">
-              <User className="w-3.5 h-3.5 text-[#8B5CF6]" />
-              {name || 'User'} ({country || 'Nigeria'})
-            </span>
-            <span className="opacity-30">·</span>
-            <span className="flex items-center gap-1.5 text-[#A78BFA]">
-              <Target className="w-3.5 h-3.5 text-[#10B981]" />
-              {userSkills?.slice(0, 4).join(', ') || 'No skills set'}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {messages.length > 0 && (
-              <button
-                type="button"
-                onClick={clearChat}
-                className="flex items-center gap-1.5 text-xs text-[#8B8B96] hover:text-white border border-white/10 hover:border-white/20 px-3 py-1.5 rounded-full transition-colors"
-              >
-                <RefreshCw className="w-3 h-3" /> New Chat
-              </button>
-            )}
-            <Link
-              href="/settings"
-              className="text-[#8B5CF6] hover:text-[#A78BFA] font-medium"
-            >
-              Edit skills →
-            </Link>
-          </div>
+  const send = async (text = input) => {
+    const message = text.trim(); if (!message || sending) return;
+    const optimisticId = `pending-${crypto.randomUUID()}`;
+    setMessages((items) => [...items, { id: optimisticId, role: 'user', content: message }]); setInput(''); setSending(true); setError(''); setWarning(''); setNotice('');
+    try {
+      const body = await apiRequest<SendResponse>('/api/navigator', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, conversationId }) }, 30000);
+      setConversationId(body.conversationId); setMessages((items) => [...items, { ...body.message, opportunities: body.opportunities }]); setWarning(body.warning ?? '');
+      await loadConversations();
+    } catch (cause) { setMessages((items) => items.filter((item) => item.id !== optimisticId)); setInput(message); setError(cause instanceof Error ? cause.message : 'Navigator could not answer.'); }
+    finally { setSending(false); }
+  };
+  const toggleSave = async (opportunity: NavigatorOpportunity) => {
+    if (savingUrl) return; const url = opportunity.application_url; setSavingUrl(url); setError('');
+    try {
+      if (savedUrls.has(url)) { const body = await apiRequest<{ items: TrackedOpportunity[] }>('/api/tracker'); const item = body.items.find((row) => row.jobUrl === url); if (!item) throw new Error('The saved application could not be found.'); await apiRequest(`/api/tracker?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' }); setSavedUrls((old) => { const next = new Set(old); next.delete(url); return next; }); setNotice('Removed from tracker.'); }
+      else { await apiRequest('/api/tracker', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ application_url: url, stage: 'wishlist' }) }); setSavedUrls((old) => new Set(old).add(url)); setNotice('Saved to your application tracker.'); }
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Tracker update failed.'); }
+    finally { setSavingUrl(''); }
+  };
+  return <PageHeader eyebrow="Opportunity discovery" title="Navigator" subtitle="Ask about active catalog listings and review profile alignment. This is not an eligibility decision.">
+    {aiConfigured === false && <div className="mb-4 flex items-start gap-2 rounded-lg border border-amber-400/20 bg-amber-400/10 p-3 text-sm text-amber-200"><Bot className="mt-0.5 h-4 w-4 shrink-0" /><span>AI is not configured. Navigator will use deterministic catalog search and label every response accordingly.</span></div>}
+    <div className="grid gap-5 lg:grid-cols-[240px_minmax(0,1fr)]">
+      <aside className="rounded-2xl border border-white/10 bg-white/[0.02] p-3"><button onClick={newConversation} disabled={sending} className="mb-3 flex w-full items-center justify-center gap-2 rounded-lg bg-violet-500 px-3 py-2 text-sm font-medium disabled:opacity-50"><Plus className="h-4 w-4" />New conversation</button><p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">History</p><div className="mt-2 max-h-64 space-y-1 overflow-y-auto lg:max-h-[60vh]">{loading && !messages.length ? <p className="p-2 text-xs text-zinc-500">Loading…</p> : conversations.length === 0 ? <p className="p-2 text-xs leading-relaxed text-zinc-500">Your conversations will be saved here.</p> : conversations.map((conversation) => <div key={conversation.id} className={`group flex items-center gap-1 rounded-lg ${conversation.id === conversationId ? 'bg-violet-500/15' : 'hover:bg-white/[0.04]'}`}><button onClick={() => void openConversation(conversation.id)} className="min-w-0 flex-1 truncate px-2 py-2 text-left text-xs text-zinc-300"><MessageSquare className="mr-1.5 inline h-3 w-3" />{conversation.title}</button><button aria-label={`Delete ${conversation.title}`} onClick={() => void removeConversation(conversation.id)} className="p-2 text-zinc-500 hover:text-rose-300"><Trash2 className="h-3 w-3" /></button></div>)}</div></aside>
+      <section className="flex min-h-[65vh] min-w-0 flex-col rounded-2xl border border-white/10 bg-white/[0.02]">
+        <div className="flex-1 space-y-5 overflow-y-auto p-4 sm:p-6">
+          {!messages.length && <div className="mx-auto max-w-xl py-8 text-center"><Sparkles className="mx-auto h-8 w-8 text-violet-400" /><h2 className="mt-4 text-xl font-semibold">What opportunity are you looking for?</h2><p className="mt-2 text-sm text-zinc-400">Navigator searches the stored catalog. It never invents listings or application URLs.</p><div className="mt-5 flex flex-wrap justify-center gap-2">{suggestions.map((suggestion) => <button key={suggestion} onClick={() => void send(suggestion)} className="rounded-full border border-white/10 px-3 py-2 text-xs text-zinc-300 hover:border-violet-400/40">{suggestion}</button>)}</div></div>}
+          {messages.map((message) => <div key={message.id} className={`flex gap-3 ${message.role === 'user' ? 'justify-end' : ''}`}>{message.role === 'assistant' && <Bot className="mt-1 h-5 w-5 shrink-0 text-violet-400" />}<div className={`max-w-3xl rounded-2xl px-4 py-3 ${message.role === 'user' ? 'bg-violet-500/15 text-white' : 'bg-white/[0.04] text-zinc-200'}`}><p className="whitespace-pre-wrap text-sm leading-relaxed">{message.content}</p>{message.model && <p className="mt-2 text-[10px] uppercase tracking-wider text-zinc-500">{message.model === 'catalog-search' ? 'Deterministic catalog search' : message.model}</p>}{message.opportunities && message.opportunities.length > 0 && <div className="mt-4 grid gap-3 xl:grid-cols-2">{message.opportunities.map((opportunity) => <OpportunityCard key={opportunity.application_url} opportunity={{ ...opportunity, match: { score: opportunity.match_score, matched: opportunity.matched_skills, gap: opportunity.skill_gap, explanation: opportunity.explanation, breakdown: opportunity.breakdown, requirementAssessment: opportunity.requirementAssessment } }} isSaved={savedUrls.has(opportunity.application_url)} onSave={() => void toggleSave(opportunity)} saving={savingUrl === opportunity.application_url} />)}</div>}</div>{message.role === 'user' && <User className="mt-1 h-5 w-5 shrink-0 text-zinc-400" />}</div>)}
+          {sending && <div role="status" className="flex items-center gap-2 text-sm text-zinc-400"><Loader2 className="h-4 w-4 animate-spin" />Searching the active catalog…</div>}<div ref={endRef} />
         </div>
-
-      {/* Chat Area */}
-      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-4 overflow-y-auto">
-
-        {/* Welcome screen */}
-        {messages.length === 0 && (
-          <div className="flex-1 flex flex-col items-center justify-center text-center py-12 space-y-8">
-            <div>
-              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#8B5CF6]/20 to-[#6366F1]/10 border border-[#8B5CF6]/20 flex items-center justify-center mx-auto mb-5 shadow-[0_0_40px_rgba(139,92,246,0.15)]">
-                <Sparkles className="w-7 h-7 text-[#A78BFA]" />
-              </div>
-              <h2 className="text-2xl sm:text-3xl font-black tracking-tight">Your AI Opportunity Advisor</h2>
-              <p className="text-[#A1A1AA] mt-3 max-w-xl mx-auto text-sm leading-relaxed">
-                Ask in plain English. I search real, verified opportunities from the Pathify database and rank them against your skills and goals — no hallucinations, only grounded results.
-              </p>
-            </div>
-            <div className="flex flex-wrap justify-center gap-2 max-w-lg">
-              {[
-                { icon: Search, label: 'Real database search' },
-                { icon: Zap, label: 'Instant match scoring' },
-                { icon: Globe, label: 'Africa-first opportunities' },
-                { icon: Bookmark, label: 'Save to tracker' },
-              ].map(({ icon: Icon, label }) => (
-                <div key={label} className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/[0.04] border border-white/[0.08] text-xs text-[#A1A1AA]">
-                  <Icon className="w-3 h-3 text-[#8B5CF6]" />{label}
-                </div>
-              ))}
-            </div>
-            <div className="w-full max-w-2xl">
-              <p className="text-xs text-[#8B8B96] mb-3 uppercase tracking-widest font-semibold">Try asking</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {SUGGESTIONS.map(s => (
-                  <button key={s} onClick={() => sendMessage(s)} className="text-left px-4 py-3 rounded-xl bg-white/[0.03] border border-white/[0.08] hover:border-[#8B5CF6]/40 hover:bg-[#8B5CF6]/[0.06] text-sm text-[#A1A1AA] hover:text-white transition-all group">
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="line-clamp-1">"{s}"</span>
-                      <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[#8B5CF6] opacity-0 group-hover:opacity-100 transition-opacity" />
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Message thread */}
-        {messages.map((msg) => (
-          <div key={msg.id} className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-            {msg.role === 'assistant' && (
-              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#8B5CF6] to-[#6366F1] flex items-center justify-center shrink-0 mt-0.5 shadow-[0_0_12px_rgba(139,92,246,0.3)]">
-                <Sparkles className="w-3.5 h-3.5 text-white" />
-              </div>
-            )}
-            <div className={`max-w-[85%] sm:max-w-[78%] space-y-4 ${msg.role === 'user' ? 'items-end' : 'items-start'} flex flex-col`}>
-              <div className={`px-4 py-3 rounded-2xl text-sm leading-relaxed ${msg.role === 'user' ? 'bg-[#8B5CF6] text-white rounded-tr-sm shadow-[0_0_20px_rgba(139,92,246,0.25)]' : 'bg-white/[0.06] border border-white/[0.10] text-[#F5F5F7] rounded-tl-sm'}`}>
-                {msg.loading ? (
-                  <div className="flex items-center gap-2 text-[#A1A1AA]">
-                    <Loader2 className="w-4 h-4 animate-spin text-[#8B5CF6]" />
-                    <span>Searching verified opportunities…</span>
-                  </div>
-                ) : (
-                  <p className="whitespace-pre-wrap">{msg.content}</p>
-                )}
-              </div>
-
-              {msg.model && !msg.loading && (
-                <span className="text-[10px] font-mono text-[#8B8B96] px-2 py-0.5 rounded bg-white/[0.03] border border-white/[0.06]">
-                  {msg.model === 'gemini-2.5-flash' ? '✦ Gemini 2.5 Flash' : '⚡ Smart Fallback'}
-                </span>
-              )}
-
-              {msg.opportunities && msg.opportunities.length > 0 && (
-                <div className="w-full space-y-2">
-                  <p className="text-[11px] uppercase tracking-widest text-[#A1A1AA] font-bold">
-                    {msg.opportunities.length} Grounded {msg.opportunities.length === 1 ? 'Match' : 'Matches'}
-                  </p>
-                  {msg.opportunities.map((opp: any, idx: number) => {
-                    const score = opp.match_score ?? opp._navigator_score ?? 0;
-                    const jobKey = opp.application_url || opp.id || String(idx);
-                    const isSaved = savedJobs.includes(jobKey);
-                    const detailHref = `/opportunities/${encodeURIComponent(jobKey)}`;
-                    return (
-                      <div key={idx} className="bg-black/40 border border-white/[0.10] hover:border-[#8B5CF6]/30 rounded-xl p-4 transition-all">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 mb-1">
-                              <span className="text-[10px] font-bold tracking-widest uppercase text-[#A1A1AA]">{opp.opportunity_type?.replace(/_/g, ' ') || 'Opportunity'}</span>
-                              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${score >= 70 ? 'bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/20' : score >= 50 ? 'bg-[#8B5CF6]/15 text-[#A78BFA] border border-[#8B5CF6]/20' : 'bg-white/5 text-[#A1A1AA] border border-white/10'}`}>{score}% match</span>
-                            </div>
-                            <Link href={detailHref}><h4 className="text-sm font-semibold hover:text-[#A78BFA] transition-colors line-clamp-1">{opp.title}</h4></Link>
-                            <p className="text-xs text-[#A1A1AA] mt-0.5 truncate">{opp.organization} · {opp.location || 'Remote'}</p>
-                            {opp.matched_skills && opp.matched_skills.length > 0 && (
-                              <div className="flex flex-wrap gap-1 mt-2">
-                                {opp.matched_skills.slice(0, 4).map((skill: string) => (
-                                  <span key={skill} className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#10B981]/10 text-[#10B981] border border-[#10B981]/15">✓ {skill}</span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                          <button onClick={() => saveOpportunity(opp)} disabled={isSaved} title={isSaved ? 'Already saved' : 'Save to tracker'} className={`p-1.5 rounded-lg transition-colors shrink-0 ${isSaved ? 'text-[#8B5CF6] bg-[#8B5CF6]/10' : 'text-[#8B8B96] hover:text-[#8B5CF6] hover:bg-[#8B5CF6]/10'}`}>
-                            {isSaved ? <CheckCircle2 className="w-4 h-4" /> : <Bookmark className="w-4 h-4" />}
-                          </button>
-                        </div>
-                        <div className="mt-3 pt-3 border-t border-white/[0.06] flex items-center justify-between">
-                          <Link href={detailHref} className="text-xs text-[#8B5CF6] hover:text-[#A78BFA] font-medium flex items-center gap-1">View full analysis <ChevronRight className="w-3 h-3" /></Link>
-                          {opp.application_url && (
-                            <a href={opp.application_url} target="_blank" rel="noopener noreferrer" className="text-xs text-white bg-white/[0.08] hover:bg-white/[0.14] px-3 py-1 rounded-full font-medium flex items-center gap-1 transition-colors">Apply <ExternalLink className="w-3 h-3" /></a>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {!msg.loading && msg.opportunities !== undefined && msg.opportunities.length === 0 && (
-                <div className="text-xs text-[#8B8B96] italic">No exact matches found. Try broader keywords — e.g., "remote fellowship" or "Python developer".</div>
-              )}
-            </div>
-            {msg.role === 'user' && (
-              <div className="w-8 h-8 rounded-full bg-white/[0.08] border border-white/[0.12] flex items-center justify-center shrink-0 mt-0.5">
-                <User className="w-3.5 h-3.5 text-[#A1A1AA]" />
-              </div>
-            )}
-          </div>
-        ))}
-        <div ref={messagesEndRef} />
-      </main>
-
-      {/* Input Area */}
-      <div className="sticky bottom-0 border-t border-white/[0.08] bg-zinc-950/90 backdrop-blur-xl">
-        <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4">
-          <div className="flex gap-3 items-end">
-            <input
-              ref={inputRef}
-              value={input}
-              onChange={e => setInput(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && !e.shiftKey && sendMessage()}
-              placeholder={authUser ? `Ask about opportunities for ${name || 'you'}…` : 'Ask about jobs, fellowships, hackathons, grants…'}
-              disabled={isLoading}
-              className="flex-1 h-12 bg-white/[0.06] border border-white/[0.12] focus:border-[#8B5CF6] focus:ring-2 focus:ring-[#8B5CF6]/20 rounded-full pl-5 pr-4 text-sm text-[#F5F5F7] placeholder-[#8B8B96] focus:outline-none transition-all disabled:opacity-60"
-            />
-            <button
-              onClick={() => sendMessage()}
-              disabled={!input.trim() || isLoading}
-              className="w-12 h-12 bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-40 disabled:cursor-not-allowed rounded-full flex items-center justify-center shrink-0 shadow-[0_0_20px_rgba(139,92,246,0.35)] transition-all"
-            >
-              {isLoading ? <Loader2 className="w-4 h-4 text-white animate-spin" /> : <Send className="w-4 h-4 text-white" />}
-            </button>
-          </div>
-          <p className="text-center text-[10px] text-[#8B8B96] mt-2">Results grounded in verified Pathify database · Never hallucinated</p>
-        </div>
-      </div>
-
-      {/* Save Toast */}
-      {saveToast && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 bg-[#0C071E] border border-[#8B5CF6]/30 text-white text-xs px-4 py-2.5 rounded-full shadow-xl flex items-center gap-2">
-          <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />{saveToast}
-        </div>
-      )}
-      </div>
-    </PageHeader>
-  );
+        <div className="border-t border-white/10 p-4">{error && <p role="alert" className="mb-3 rounded-lg border border-red-400/20 bg-red-400/10 p-2 text-xs text-red-200">{error}</p>}{warning && <p className="mb-3 text-xs text-amber-300">{warning}</p>}{notice && <p role="status" className="mb-3 text-xs text-emerald-300">{notice} <Link href="/tracker" className="underline">Open tracker</Link></p>}<form onSubmit={(event) => { event.preventDefault(); void send(); }} className="flex gap-2"><label htmlFor="navigator-message" className="sr-only">Message Navigator</label><input id="navigator-message" value={input} maxLength={2000} onChange={(event) => setInput(event.target.value)} placeholder="Ask about real catalog opportunities…" disabled={sending} className="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950 px-4 py-3 text-sm text-white outline-none focus:border-violet-400/50 disabled:opacity-50" /><button disabled={sending || !input.trim()} aria-label="Send message" className="rounded-xl bg-violet-500 px-4 text-white disabled:opacity-40">{sending ? <Loader2 className="h-5 w-5 animate-spin" /> : <Send className="h-5 w-5" />}</button></form><p className="mt-2 text-[11px] text-zinc-500">Verify deadlines and requirements on the original listing before applying.</p></div>
+      </section>
+    </div>
+  </PageHeader>;
 }

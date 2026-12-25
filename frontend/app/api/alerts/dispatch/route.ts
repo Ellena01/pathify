@@ -182,7 +182,7 @@ export async function POST(request: Request) {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://pathify.app').replace(/\/$/, '');
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://pathify-iq.vercel.app').replace(/\/$/, '');
 
   const { data: optedIn, error: usersError } = await admin
     .from('user_profiles')

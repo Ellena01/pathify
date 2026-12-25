@@ -1,280 +1,52 @@
 'use client';
 
-import React, { useState } from 'react';
-import Link from 'next/link';
-import {
-  Shield,
-  Copy,
-  Check,
-  Share2,
-  ExternalLink,
-  Edit3,
-  CheckCircle2,
-  GraduationCap,
-  Briefcase,
-  Target,
-  Sparkles,
-  Lock,
-  Globe
-} from 'lucide-react';
-import { PageHeader } from '@/components/layout/PageHeader';
+import { useCallback, useEffect, useState } from 'react';
+import { Check, Copy, ExternalLink, Eye, EyeOff, Loader2, RefreshCw, Settings2, ShieldCheck } from 'lucide-react';
 import { useUserStore } from '@/app/store';
-import { calculateProfileCompleteness } from '@/app/types/passport';
-import { createClient } from '@/utils/supabase/client';
+import { apiRequest } from '@/lib/client-api';
+import { calculateProfileCompleteness, type CanonicalPassport } from '@/app/types/passport';
+import { ProfileEditor } from '@/components/profile/ProfileEditor';
 
 export default function PassportPage() {
   const user = useUserStore();
-  const supabase = createClient();
-  const [copiedId, setCopiedId] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [isTogglingPublic, setIsTogglingPublic] = useState(false);
-
-  const completeness = calculateProfileCompleteness(user);
-
-  const copyPassportId = async () => {
-    if (!user.passport_id) return;
-    await navigator.clipboard.writeText(user.passport_id);
-    setCopiedId(true);
-    setTimeout(() => setCopiedId(false), 2000);
-  };
-
-  const copyShareLink = async () => {
-    if (!user.passport_share_slug) return;
-    const url = `${window.location.origin}/p/${user.passport_share_slug}`;
-    await navigator.clipboard.writeText(url);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 2000);
-  };
-
-  const togglePublic = async () => {
-    setIsTogglingPublic(true);
+  const [loading, setLoading] = useState(!user.passport_id);
+  const [busy, setBusy] = useState('');
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<null | 'publish' | 'reissue' | 'rotate'>(null);
+  const load = useCallback(async () => {
+    setLoading(true); setError('');
+    try { const body = await apiRequest<{ passport: Partial<CanonicalPassport> }>('/api/passport'); if (!body.passport?.id) throw new Error('The Passport response was incomplete.'); useUserStore.getState().hydrate(body.passport); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Your Passport could not be loaded.'); }
+    finally { setLoading(false); }
+  }, []);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void load(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [load]);
+  const action = async (kind: 'toggle' | 'reissue' | 'rotate', nextPublic?: boolean) => {
+    setBusy(kind); setError(''); setMessage('');
     try {
-      const res = await fetch('/api/passport', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'toggle_public' }),
-      });
-      const data = await res.json();
-      if (!data.error) {
-        user.setProfile({
-          is_passport_public: data.is_passport_public,
-          passport_share_slug: data.passport_share_slug,
-        });
-      }
-    } catch (err) {
-      console.warn('Failed to toggle public state:', err);
-    } finally {
-      setIsTogglingPublic(false);
-    }
+      const body = await apiRequest<Record<string, unknown>>('/api/passport', { method: 'POST', body: JSON.stringify(kind === 'toggle' ? { action: 'toggle_public', is_public: nextPublic } : kind === 'reissue' ? { action: 'regenerate_passport' } : { action: 'regenerate_slug' }) });
+      const passport = body.passport && typeof body.passport === 'object' ? body.passport as Partial<CanonicalPassport> : { passport_share_slug: typeof body.passport_share_slug === 'string' ? body.passport_share_slug : undefined };
+      useUserStore.getState().setProfile(passport);
+      setMessage(kind === 'toggle' ? nextPublic ? 'Your Passport is public.' : 'Your Passport is private.' : kind === 'reissue' ? 'A new Passport identifier was issued. The previous identifier is no longer your active identifier.' : 'Your public link was rotated. The old link no longer works.');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'The Passport operation failed.'); }
+    finally { setBusy(''); setConfirmAction(null); }
   };
-
-  return (
-    <PageHeader
-      title="Talent Passport"
-      subtitle="Your portable, cryptographically structured professional credential"
-    >
-      <div className="space-y-6 max-w-4xl mx-auto">
-        {/* Passport Identity Credential Card */}
-        <div className="bg-gradient-to-br from-white/[0.08] via-white/[0.04] to-transparent border border-white/[0.12] rounded-3xl p-6 sm:p-8 backdrop-blur-xl shadow-[0_16px_48px_rgba(0,0,0,0.4)] relative overflow-hidden">
-          {/* Subtle glow background */}
-          <div className="absolute top-0 right-0 w-72 h-72 bg-[#8B5CF6]/10 rounded-full blur-3xl pointer-events-none" />
-
-          {/* Header */}
-          <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-white/[0.08]">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#8B5CF6] to-[#6366F1] flex items-center justify-center text-white shadow-[0_0_20px_rgba(139,92,246,0.35)]">
-                <Shield className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-xl font-black tracking-tight text-white">PORTABLE TALENT PASSPORT</h2>
-                <span className="text-[11px] font-mono uppercase tracking-widest text-[#A78BFA]">
-                  {user.country ? `${user.country} Jurisdiction` : 'Global Credential'}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
-                  user.is_passport_public
-                    ? 'bg-emerald-500/15 text-[#10B981] border-emerald-500/25'
-                    : 'bg-white/5 text-[#A1A1AA] border-white/10'
-                }`}
-              >
-                {user.is_passport_public ? (
-                  <>
-                    <Globe className="w-3.5 h-3.5 text-[#10B981]" /> Public Credential
-                  </>
-                ) : (
-                  <>
-                    <Lock className="w-3.5 h-3.5 text-[#8B8B96]" /> Private Credential
-                  </>
-                )}
-              </span>
-
-              <button
-                onClick={togglePublic}
-                disabled={isTogglingPublic}
-                className="text-xs font-semibold px-3 py-1 rounded-full bg-white/[0.06] hover:bg-white/10 text-white border border-white/10 transition-colors"
-              >
-                {user.is_passport_public ? 'Make Private' : 'Enable Sharing'}
-              </button>
-            </div>
-          </div>
-
-          {/* Passport ID Banner */}
-          <div className="my-6 p-4 rounded-2xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <span className="text-[10px] font-bold uppercase tracking-widest text-[#8B8B96] block mb-0.5">
-                Passport Identifier (Unique & Immutable)
-              </span>
-              <span className="text-lg sm:text-xl font-mono font-black text-[#A78BFA] tracking-wider">
-                {user.passport_id || 'Generating Passport…'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                onClick={copyPassportId}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-semibold text-white border border-white/10 transition-all"
-              >
-                {copiedId ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedId ? 'Copied ID' : 'Copy ID'}</span>
-              </button>
-
-              {user.is_passport_public && user.passport_share_slug && (
-                <button
-                  onClick={copyShareLink}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 text-xs font-semibold text-[#A78BFA] border border-[#8B5CF6]/30 transition-all"
-                >
-                  {copiedLink ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Share2 className="w-3.5 h-3.5" />}
-                  <span>{copiedLink ? 'Link Copied' : 'Share Link'}</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* User Details Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="space-y-1">
-              <span className="text-xs uppercase tracking-wider text-[#8B8B96] font-semibold">Holder Identity</span>
-              <p className="text-base font-bold text-white">{user.name || 'Not set'}</p>
-              <p className="text-xs text-[#A1A1AA]">{user.role || 'Independent Technologist'}</p>
-            </div>
-
-            <div className="space-y-1">
-              <span className="text-xs uppercase tracking-wider text-[#8B8B96] font-semibold">Location / Base</span>
-              <p className="text-base font-bold text-white">{user.country || 'Global / Remote'}</p>
-              <p className="text-xs text-[#A1A1AA]">
-                Issued {user.passport_issued_at ? new Date(user.passport_issued_at).toLocaleDateString() : 'Active'}
-              </p>
-            </div>
-          </div>
-
-          {/* Completeness Bar */}
-          <div className="mt-6 pt-4 border-t border-white/[0.08] space-y-2">
-            <div className="flex justify-between items-center text-xs">
-              <span className="text-[#A1A1AA] font-semibold">Profile Completeness</span>
-              <span className="font-mono font-bold text-[#A78BFA]">{completeness}%</span>
-            </div>
-            <div className="h-2 bg-white/[0.08] rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#10B981] rounded-full transition-all duration-700"
-                style={{ width: `${completeness}%` }}
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Section 2: Skills & Competencies */}
-        <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[#A78BFA]" />
-              <h3 className="text-sm font-bold uppercase tracking-wider text-white">Verified Skills & Tools</h3>
-            </div>
-            <Link href="/settings" className="text-xs text-[#8B5CF6] hover:text-[#A78BFA] font-semibold flex items-center gap-1">
-              <Edit3 className="w-3 h-3" /> Edit in Settings
-            </Link>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {(user.skills || []).length > 0 ? (
-              user.skills.map((skill) => (
-                <span
-                  key={skill}
-                  className="px-3 py-1 rounded-full text-xs font-semibold bg-[#8B5CF6]/15 text-[#A78BFA] border border-[#8B5CF6]/25"
-                >
-                  ✓ {skill}
-                </span>
-              ))
-            ) : (
-              <span className="text-xs text-[#8B8B96] italic">No skills added yet. Visit Settings to add skills for matching.</span>
-            )}
-          </div>
-        </div>
-
-        {/* Section 3: Career Goals & Education */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-3">
-            <div className="flex items-center gap-2">
-              <Target className="w-4 h-4 text-[#A78BFA]" />
-              <h3 className="text-sm font-bold uppercase tracking-wider text-white">Target Opportunities</h3>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {(user.goals || []).length > 0 ? (
-                user.goals.map((goal) => (
-                  <span
-                    key={goal}
-                    className="px-3 py-1 rounded-full text-xs font-medium bg-white/[0.04] border border-white/10 text-white"
-                  >
-                    🎯 {goal}
-                  </span>
-                ))
-              ) : (
-                <span className="text-xs text-[#8B8B96] italic">No goals defined yet.</span>
-              )}
-            </div>
-          </div>
-
-          <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-3">
-            <div className="flex items-center gap-2">
-              <GraduationCap className="w-4 h-4 text-[#A78BFA]" />
-              <h3 className="text-sm font-bold uppercase tracking-wider text-white">Education</h3>
-            </div>
-            {user.metadata?.education?.institution ? (
-              <div className="text-xs space-y-1">
-                <p className="font-bold text-white">{user.metadata.education.institution}</p>
-                <p className="text-[#A1A1AA]">
-                  {user.metadata.education.field || 'General Study'} · Class of {user.metadata.education.graduationYear || 'Present'}
-                </p>
-              </div>
-            ) : (
-              <span className="text-xs text-[#8B8B96] italic">No educational background recorded.</span>
-            )}
-          </div>
-        </div>
-
-        {/* Public view preview callout */}
-        {user.is_passport_public && user.passport_share_slug && (
-          <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-[#10B981]" />
-              <span className="text-xs text-emerald-300">
-                Your Passport is public. Anyone with your link can view verified credentials.
-              </span>
-            </div>
-            <a
-              href={`/p/${user.passport_share_slug}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-xs font-bold text-[#10B981] hover:underline flex items-center gap-1"
-            >
-              Open public page <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-          </div>
-        )}
-      </div>
-    </PageHeader>
-  );
+  const copy = async (value: string, label: string) => { setError(''); try { await navigator.clipboard.writeText(value); setMessage(`${label} copied.`); } catch { setError(`Could not copy the ${label.toLowerCase()}. Select and copy it manually.`); } };
+  const completeness = calculateProfileCompleteness(user);
+  if (editing) return <div className="mx-auto max-w-5xl space-y-5 pb-16"><div className="flex items-center justify-between gap-3"><div><h1 className="text-2xl font-semibold">Edit profile and Passport</h1><p className="mt-1 text-sm text-zinc-400">All entries are self-reported unless explicitly stated otherwise.</p></div><button onClick={() => setEditing(false)} className="rounded-lg border border-white/10 px-4 py-2 text-sm">Back to Passport</button></div><ProfileEditor /></div>;
+  return <div className="mx-auto max-w-5xl space-y-6 pb-16">
+    <header className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-violet-400">Talent Passport</p><h1 className="mt-2 text-3xl font-semibold tracking-tight">Your profile, clearly stated</h1><p className="mt-2 max-w-2xl text-sm text-zinc-400">Share your self-reported skills, experience and goals. Pathify does not independently verify credentials.</p></div><button onClick={() => setEditing(true)} className="inline-flex items-center gap-2 rounded-lg border border-white/10 px-4 py-2 text-sm"><Settings2 className="h-4 w-4" />Edit profile</button></header>
+    {error && <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-400/20 bg-red-400/10 p-3 text-sm text-red-200"><span>{error}</span>{!user.passport_id && <button onClick={() => void load()} className="underline">Retry</button>}</div>}{message && <p role="status" className="flex items-center gap-2 text-sm text-emerald-300"><Check className="h-4 w-4" />{message}</p>}
+    {loading ? <div className="flex items-center gap-2 py-16 text-zinc-400"><Loader2 className="h-5 w-5 animate-spin" />Loading Passport…</div> : !user.passport_id ? <div className="rounded-2xl border border-white/10 p-8 text-center"><h2 className="font-semibold">Passport unavailable</h2><p className="mt-2 text-sm text-zinc-400">A database-issued identifier is required before your Passport can be shared.</p></div> : <>
+      <section className="overflow-hidden rounded-2xl border border-violet-400/20 bg-gradient-to-br from-violet-500/10 to-white/[0.02] p-6"><div className="flex flex-wrap justify-between gap-6"><div><p className="text-xs uppercase tracking-wider text-violet-300">Pathify Talent Passport</p><h2 className="mt-3 text-3xl font-semibold">{user.name || 'Unnamed profile'}</h2><p className="mt-1 text-zinc-300">{user.role || 'No headline added'}</p><p className="mt-2 text-sm text-zinc-500">{user.country || 'Location not stated'}</p></div><div className="sm:text-right"><p className="text-xs text-zinc-500">Passport ID</p><p className="mt-1 font-mono text-xl text-white">{user.passport_id}</p><button onClick={() => void copy(user.passport_id!, 'Passport ID')} className="mt-2 inline-flex items-center gap-1 text-xs text-violet-300"><Copy className="h-3 w-3" />Copy ID</button><p className="mt-3 text-xs text-zinc-500">Issued {user.passport_issued_at ? new Date(user.passport_issued_at).toLocaleDateString() : 'date unavailable'}</p></div></div><div className="mt-6 border-t border-white/10 pt-4"><div className="flex justify-between text-xs"><span className="text-zinc-400">Profile completeness</span><span>{completeness}%</span></div><div className="mt-2 h-2 rounded-full bg-white/10"><div className="h-2 rounded-full bg-violet-400" style={{ width: `${completeness}%` }} /></div></div></section>
+      <section className="grid gap-4 sm:grid-cols-2"><div className="rounded-2xl border border-white/10 p-5"><div className="flex items-center justify-between"><h2 className="font-semibold">Public sharing</h2>{user.is_passport_public ? <Eye className="h-5 w-5 text-emerald-300" /> : <EyeOff className="h-5 w-5 text-zinc-500" />}</div><p className="mt-2 text-sm leading-relaxed text-zinc-400">{user.is_passport_public ? 'Anyone with the public link can read the fields included in the shared Passport.' : 'Your Passport is private. Publishing creates a public link to your selected profile information.'}</p><button disabled={Boolean(busy)} onClick={() => user.is_passport_public ? void action('toggle', false) : setConfirmAction('publish')} className={`mt-4 rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-50 ${user.is_passport_public ? 'border border-white/10' : 'bg-violet-500'}`}>{busy === 'toggle' ? 'Updating…' : user.is_passport_public ? 'Make private' : 'Publish Passport'}</button>{user.is_passport_public && user.passport_share_slug && <div className="mt-4 flex flex-wrap gap-3"><button onClick={() => void copy(`${window.location.origin}/p/${user.passport_share_slug}`, 'Public link')} className="inline-flex items-center gap-1 text-xs text-violet-300"><Copy className="h-3 w-3" />Copy public link</button><a target="_blank" rel="noopener noreferrer" href={`/p/${user.passport_share_slug}`} className="inline-flex items-center gap-1 text-xs text-zinc-300">Open public view<ExternalLink className="h-3 w-3" /></a></div>}</div>
+      <div className="rounded-2xl border border-white/10 p-5"><div className="flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-violet-400" /><h2 className="font-semibold">Identifier and link safety</h2></div><p className="mt-2 text-sm text-zinc-400">Reissuing changes your Passport ID. Rotating the slug invalidates the previous public link.</p><div className="mt-4 flex flex-wrap gap-3"><button disabled={Boolean(busy)} onClick={() => setConfirmAction('reissue')} className="inline-flex items-center gap-1 text-xs text-amber-300"><RefreshCw className="h-3 w-3" />Reissue ID</button><button disabled={Boolean(busy) || !user.is_passport_public} onClick={() => setConfirmAction('rotate')} className="inline-flex items-center gap-1 text-xs text-zinc-300 disabled:opacity-40"><RefreshCw className="h-3 w-3" />Rotate public link</button></div></div></section>
+      <section className="grid gap-4 sm:grid-cols-2"><div className="rounded-2xl border border-white/10 p-5"><h2 className="text-sm font-semibold">Self-reported skills</h2><div className="mt-3 flex flex-wrap gap-2">{user.skills.length ? user.skills.map((skill) => <span key={skill} className="rounded-full bg-white/[0.06] px-3 py-1 text-xs text-zinc-300">{skill}</span>) : <p className="text-sm text-zinc-500">No skills added.</p>}</div></div><div className="rounded-2xl border border-white/10 p-5"><h2 className="text-sm font-semibold">Experience and projects</h2><p className="mt-3 text-sm text-zinc-400">{user.metadata?.experience?.length ?? 0} experience entries · {user.metadata?.projects?.length ?? 0} projects · {user.metadata?.certifications?.length ?? 0} self-reported certifications</p></div></section>
+    </>}
+    {confirmAction && <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4" role="presentation"><div role="dialog" aria-modal="true" aria-labelledby="passport-confirm-title" className="w-full max-w-md rounded-2xl border border-white/10 bg-zinc-950 p-6"><h2 id="passport-confirm-title" className="text-lg font-semibold">{confirmAction === 'publish' ? 'Publish your Passport?' : confirmAction === 'reissue' ? 'Reissue your Passport ID?' : 'Rotate your public link?'}</h2><p className="mt-2 text-sm leading-relaxed text-zinc-400">{confirmAction === 'publish' ? 'Your profile name, headline, country, skills, goals and structured background will be publicly readable. Do not publish sensitive information.' : confirmAction === 'reissue' ? 'The current Passport ID will be replaced. Any document using the old ID should be updated.' : 'The existing public URL will stop working immediately.'}</p><div className="mt-5 flex justify-end gap-2"><button onClick={() => setConfirmAction(null)} className="rounded-lg border border-white/10 px-4 py-2 text-sm">Cancel</button><button onClick={() => void action(confirmAction === 'publish' ? 'toggle' : confirmAction, confirmAction === 'publish' ? true : undefined)} className="rounded-lg bg-violet-500 px-4 py-2 text-sm">{busy ? 'Working…' : 'Confirm'}</button></div></div></div>}
+  </div>;
 }

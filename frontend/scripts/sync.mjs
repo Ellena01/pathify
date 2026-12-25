@@ -80,7 +80,7 @@ const baseUrl = (
   option('url') ??
   process.env.SYNC_URL ??
   (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined) ??
-  (process.env.NEXT_PUBLIC_SITE_URL ? `https://${process.env.NEXT_PUBLIC_SITE_URL}` : undefined) ??
+  (process.env.NEXT_PUBLIC_SITE_URL ? (/^https?:\/\//.test(process.env.NEXT_PUBLIC_SITE_URL) ? process.env.NEXT_PUBLIC_SITE_URL : `https://${process.env.NEXT_PUBLIC_SITE_URL}`) : undefined) ??
   'http://localhost:3000'
 ).replace(/\/+$/, '');
 

@@ -104,6 +104,8 @@ export const useUserStore = create<UserStore>((set) => ({
       is_passport_public: false,
       passport_issued_at: null,
       onboarding_completed: false,
+      alert_opt_in: false,
+      alert_threshold: 70,
       jurisdiction: null,
       isAdmin: false,
       account_type: 'individual',

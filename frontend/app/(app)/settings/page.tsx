@@ -1,324 +1,55 @@
 'use client';
 
-import React, { useState } from 'react';
-import {
-  User,
-  GraduationCap,
-  Sparkles,
-  Target,
-  Sliders,
-  Check,
-  X,
-  AlertCircle
-} from 'lucide-react';
-import { PageHeader } from '@/components/layout/PageHeader';
-import { SecondaryTabs } from '@/components/layout/SecondaryTabs';
-import { useUserStore } from '@/app/store';
-import { useProfileAutosave } from '@/app/hooks/useAutosave';
-import { calculateProfileCompleteness } from '@/app/types/passport';
-
-const POPULAR_SKILLS = [
-  'React', 'TypeScript', 'Next.js', 'Python', 'FastAPI', 'Node.js',
-  'PostgreSQL', 'Tailwind CSS', 'Docker', 'Machine Learning',
-  'UI/UX Design', 'Figma', 'Product Management', 'Data Science',
-  'AWS', 'Go', 'Flutter', 'GraphQL', 'Rust'
-];
-
-const CAREER_GOALS = [
-  'Remote Job', 'Fellowship', 'Hackathon', 'Internship',
-  'Startup Funding', 'Scholarship', 'Open Source', 'Mentorship'
-];
-
-const COUNTRIES = [
-  'Nigeria', 'Kenya', 'Ghana', 'Rwanda', 'South Africa',
-  'Ethiopia', 'Egypt', 'Morocco', 'Senegal', 'Uganda',
-  'Tanzania', 'Cameroon', 'Zambia', 'Zimbabwe', 'Global / Remote'
-];
+import { useState } from 'react';
+import { LockKeyhole, LogOut, ShieldCheck } from 'lucide-react';
+import { createOptionalClient } from '@/utils/supabase/client';
+import { signOutBrowser, signedOutLoginPath } from '@/lib/auth/sign-out';
+import { friendlyAuthError } from '@/lib/auth/browser';
+import { ProfileEditor } from '@/components/profile/ProfileEditor';
 
 export default function SettingsPage() {
-  const user = useUserStore();
-  const { scheduleSave, status: autosaveStatus } = useProfileAutosave({ debounceMs: 700 });
-  const [skillInput, setSkillInput] = useState('');
-  const [activeTab, setActiveTab] = useState('all');
-
-  const completeness = calculateProfileCompleteness(user);
-
-  const toggleSkill = (skill: string) => {
-    const current = user.skills || [];
-    const exists = current.includes(skill);
-    const updated = exists ? current.filter((s) => s !== skill) : [...current, skill];
-    scheduleSave({ skills: updated });
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [securityBusy, setSecurityBusy] = useState(false);
+  const [securityMessage, setSecurityMessage] = useState('');
+  const [securityError, setSecurityError] = useState('');
+  const changePassword = async (event: React.FormEvent) => {
+    event.preventDefault(); setSecurityMessage(''); setSecurityError('');
+    if (password.length < 8) { setSecurityError('Use a password with at least 8 characters.'); return; }
+    if (password !== confirm) { setSecurityError('The passwords do not match.'); return; }
+    setSecurityBusy(true);
+    const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      // Supabase browser methods do not accept an AbortSignal. A local bounded
+      // wrapper stops waiting honestly and never claims success on a timeout.
+      const supabase = createOptionalClient();
+      if (!supabase) throw new Error('Authentication is not configured for this deployment.');
+      const result = await Promise.race([supabase.auth.updateUser({ password }), new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('The password update timed out and has not been confirmed.'))))]);
+      if (result.error) throw result.error;
+      setPassword(''); setConfirm(''); setSecurityMessage('Your password was updated.');
+    } catch (cause) { setSecurityError(friendlyAuthError(cause, 'Your password could not be updated.')); }
+    finally { clearTimeout(timeout); setSecurityBusy(false); }
   };
-
-  const addSkill = () => {
-    const trimmed = skillInput.trim();
-    if (trimmed && !(user.skills || []).includes(trimmed)) {
-      scheduleSave({ skills: [...(user.skills || []), trimmed] });
-      setSkillInput('');
-    }
+  const signOut = async () => {
+    setSecurityBusy(true); setSecurityError('');
+    try {
+      const result = await signOutBrowser('global');
+      window.location.assign(signedOutLoginPath(result));
+    } catch (cause) { setSecurityError(friendlyAuthError(cause, 'Sign out could not be completed.')); setSecurityBusy(false); }
   };
-
-  const toggleGoal = (goal: string) => {
-    const current = user.goals || [];
-    const exists = current.includes(goal);
-    const updated = exists ? current.filter((g) => g !== goal) : [...current, goal];
-    scheduleSave({ goals: updated });
-  };
-
-  return (
-    <PageHeader
-      title="Profile & Settings"
-      subtitle="Edit your canonical profile — all matching and recommendations update instantly"
-    >
-      <div className="max-w-3xl mx-auto space-y-6">
-        {/* Secondary Navigation Tabs */}
-        <div className="border-b border-white/[0.08] pb-2">
-          <SecondaryTabs
-            tabs={[
-              { id: 'all', label: 'All Settings' },
-              { id: 'identity', label: 'Identity', icon: User },
-              { id: 'skills', label: 'Skills', icon: Sparkles, badge: (user.skills || []).length },
-              { id: 'goals', label: 'Goals', icon: Target },
-              { id: 'education', label: 'Education & Bio', icon: GraduationCap },
-            ]}
-            activeTab={activeTab}
-            onTabChange={(id) => setActiveTab(id)}
-          />
-        </div>
-
-        {/* Autosave info alert */}
-        <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between text-xs text-[#A1A1AA]">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-[#A78BFA]" />
-            <span>Changes autosave automatically to your permanent Supabase record.</span>
-          </div>
-          <span className="font-mono text-[#A78BFA] font-bold">{completeness}% completeness</span>
-        </div>
-
-        {/* Section 1: Basic Identity */}
-        {(activeTab === 'all' || activeTab === 'identity') && (
-        <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-5">
-          <div className="flex items-center gap-2 border-b border-white/[0.08] pb-3">
-            <User className="w-4 h-4 text-[#A78BFA]" />
-            <h2 className="text-sm font-bold uppercase tracking-wider text-white">Basic Identity</h2>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="text-xs uppercase tracking-wider text-[#A1A1AA] font-semibold block mb-1">
-                Full Name
-              </label>
-              <input
-                type="text"
-                value={user.name || ''}
-                onChange={(e) => scheduleSave({ name: e.target.value })}
-                className="w-full h-11 bg-black/40 border border-white/15 rounded-xl px-4 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs uppercase tracking-wider text-[#A1A1AA] font-semibold block mb-1">
-                Professional Role / Headline
-              </label>
-              <input
-                type="text"
-                value={user.role || ''}
-                onChange={(e) => scheduleSave({ role: e.target.value })}
-                className="w-full h-11 bg-black/40 border border-white/15 rounded-xl px-4 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="text-xs uppercase tracking-wider text-[#A1A1AA] font-semibold block mb-1">
-                Location / Country
-              </label>
-              <select
-                value={user.country || 'Nigeria'}
-                onChange={(e) => scheduleSave({ country: e.target.value })}
-                className="w-full h-11 bg-zinc-950 border border-white/15 rounded-xl px-4 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-              >
-                {COUNTRIES.map((c) => (
-                  <option key={c} value={c} className="bg-zinc-950 text-white">
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
-        )}
-
-        {/* Section 2: Skills & Competencies */}
-        {(activeTab === 'all' || activeTab === 'skills') && (
-        <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-5">
-          <div className="flex items-center gap-2 border-b border-white/[0.08] pb-3">
-            <Sparkles className="w-4 h-4 text-[#A78BFA]" />
-            <h2 className="text-sm font-bold uppercase tracking-wider text-white">Skills & Competencies</h2>
-          </div>
-
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={skillInput}
-              onChange={(e) => setSkillInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), addSkill())}
-              placeholder="Add skill (e.g. FastAPI, Tailwind, PyTorch)"
-              className="flex-1 h-11 bg-black/40 border border-white/15 rounded-xl px-4 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-            />
-            <button
-              type="button"
-              onClick={addSkill}
-              className="px-4 h-11 bg-[#8B5CF6] hover:bg-[#7C3AED] rounded-xl text-xs font-bold text-white transition-colors"
-            >
-              Add
-            </button>
-          </div>
-
-          {/* Active skills */}
-          <div className="space-y-2">
-            <span className="text-xs uppercase tracking-wider text-[#A1A1AA] block font-semibold">
-              Current Skills ({(user.skills || []).length}):
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {(user.skills || []).map((skill) => (
-                <span
-                  key={skill}
-                  onClick={() => toggleSkill(skill)}
-                  className="px-3 py-1 rounded-full text-xs font-semibold bg-[#8B5CF6]/20 text-[#A78BFA] border border-[#8B5CF6]/30 cursor-pointer flex items-center gap-1.5 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-500/30 transition-colors"
-                >
-                  {skill} <X className="w-3 h-3" />
-                </span>
-              ))}
-            </div>
-          </div>
-
-          {/* Quick add */}
-          <div className="space-y-2 pt-2 border-t border-white/[0.06]">
-            <span className="text-xs uppercase tracking-wider text-[#8B8B96] block font-semibold">
-              Popular Suggestions:
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {POPULAR_SKILLS.filter((s) => !(user.skills || []).includes(s)).slice(0, 12).map((skill) => (
-                <button
-                  key={skill}
-                  type="button"
-                  onClick={() => toggleSkill(skill)}
-                  className="px-2.5 py-1 rounded-full text-xs bg-white/[0.04] border border-white/[0.08] hover:border-white/20 text-[#A1A1AA] hover:text-white transition-colors"
-                >
-                  + {skill}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-        )}
-
-        {/* Section 3: Career Goals */}
-        {(activeTab === 'all' || activeTab === 'goals') && (
-        <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-4">
-          <div className="flex items-center gap-2 border-b border-white/[0.08] pb-3">
-            <Target className="w-4 h-4 text-[#A78BFA]" />
-            <h2 className="text-sm font-bold uppercase tracking-wider text-white">Target Opportunities</h2>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {CAREER_GOALS.map((goal) => {
-              const selected = (user.goals || []).includes(goal);
-              return (
-                <button
-                  key={goal}
-                  type="button"
-                  onClick={() => toggleGoal(goal)}
-                  className={`p-3 rounded-xl border text-xs font-semibold transition-all flex items-center justify-between ${
-                    selected
-                      ? 'bg-[#8B5CF6]/20 border-[#8B5CF6] text-white shadow-[0_0_12px_rgba(139,92,246,0.2)]'
-                      : 'bg-white/[0.03] border-white/[0.08] text-[#8B8B96] hover:text-white'
-                  }`}
-                >
-                  <span>{goal}</span>
-                  {selected && <Check className="w-3.5 h-3.5 text-[#A78BFA]" />}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        )}
-
-        {/* Section 4: Education & Bio */}
-        {(activeTab === 'all' || activeTab === 'education') && (
-        <div className="bg-white/[0.04] border border-white/[0.08] rounded-2xl p-6 backdrop-blur-lg space-y-4">
-          <div className="flex items-center gap-2 border-b border-white/[0.08] pb-3">
-            <GraduationCap className="w-4 h-4 text-[#A78BFA]" />
-            <h2 className="text-sm font-bold uppercase tracking-wider text-white">Education & Background</h2>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="text-xs uppercase tracking-wider text-[#A1A1AA] font-semibold block mb-1">
-                Institution
-              </label>
-              <input
-                type="text"
-                value={user.metadata?.education?.institution || ''}
-                onChange={(e) =>
-                  scheduleSave({
-                    metadata: {
-                      ...user.metadata,
-                      education: {
-                        ...(user.metadata?.education || { program: '', field: '', level: '', graduationYear: '' }),
-                        institution: e.target.value,
-                      },
-                    },
-                  })
-                }
-                className="w-full h-11 bg-black/40 border border-white/15 rounded-xl px-4 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs uppercase tracking-wider text-[#A1A1AA] font-semibold block mb-1">
-                Field of Study
-              </label>
-              <input
-                type="text"
-                value={user.metadata?.education?.field || ''}
-                onChange={(e) =>
-                  scheduleSave({
-                    metadata: {
-                      ...user.metadata,
-                      education: {
-                        ...(user.metadata?.education || { institution: '', program: '', level: '', graduationYear: '' }),
-                        field: e.target.value,
-                      },
-                    },
-                  })
-                }
-                className="w-full h-11 bg-black/40 border border-white/15 rounded-xl px-4 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="text-xs uppercase tracking-wider text-[#A1A1AA] font-semibold block mb-1">
-                Professional Bio / Summary
-              </label>
-              <textarea
-                rows={3}
-                value={user.metadata?.bio || ''}
-                onChange={(e) =>
-                  scheduleSave({
-                    metadata: {
-                      ...user.metadata,
-                      bio: e.target.value,
-                    },
-                  })
-                }
-                className="w-full bg-black/40 border border-white/15 rounded-xl p-3 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
-              />
-            </div>
-          </div>
-        </div>
-        )}
-      </div>
-    </PageHeader>
-  );
+  return <div className="mx-auto max-w-5xl space-y-8 pb-16">
+    <header><p className="text-xs font-semibold uppercase tracking-[0.18em] text-violet-400">Account settings</p><h1 className="mt-2 text-3xl font-semibold tracking-tight">Profile and security</h1><p className="mt-2 text-sm text-zinc-400">Manage the information used for matching and the security of your account.</p></header>
+    <ProfileEditor />
+    <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-5">
+      <div className="flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-violet-400" /><h2 className="font-semibold">Account security</h2></div>
+      <form onSubmit={(event) => void changePassword(event)} className="mt-4 grid gap-4 sm:grid-cols-2">
+        <label className="text-xs text-zinc-400">New password<input type="password" autoComplete="new-password" minLength={8} required value={password} onChange={(e) => setPassword(e.target.value)} className="mt-1.5 h-10 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 text-sm text-white" /></label>
+        <label className="text-xs text-zinc-400">Confirm new password<input type="password" autoComplete="new-password" minLength={8} required value={confirm} onChange={(e) => setConfirm(e.target.value)} className="mt-1.5 h-10 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 text-sm text-white" /></label>
+        <button disabled={securityBusy} className="inline-flex w-fit items-center gap-2 rounded-lg bg-white/10 px-4 py-2 text-sm disabled:opacity-50"><LockKeyhole className="h-4 w-4" />Update password</button>
+      </form>
+      <div className="mt-5 flex flex-wrap items-center gap-3"><button type="button" disabled={securityBusy} onClick={() => void signOut()} className="inline-flex items-center gap-2 rounded-lg border border-rose-400/20 px-4 py-2 text-sm text-rose-200 disabled:opacity-50"><LogOut className="h-4 w-4" />Sign out all sessions</button></div>
+      {securityError && <p role="alert" className="mt-3 text-sm text-red-300">{securityError}</p>}{securityMessage && <p role="status" className="mt-3 text-sm text-emerald-300">{securityMessage}</p>}
+      <p className="mt-4 text-xs text-zinc-500">Email changes and account deletion require a verified support workflow; they are intentionally not presented as unsafe one-click actions.</p>
+    </section>
+  </div>;
 }

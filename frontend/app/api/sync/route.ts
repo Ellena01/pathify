@@ -1,192 +1,131 @@
 import { NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import { authorizeCronRequest } from '@/lib/server-auth';
-import {
-  DEFAULT_QUERIES,
-  MAX_RECORDS,
-  buildSearchQueries,
-  dedupeBatch,
-  type QueryInput,
-} from './normalize';
+import { withTimeout } from '@/lib/http';
 import { createAdminClient } from '@/utils/supabase/admin';
+import { dedupeBatch, buildSearchQueries, DEFAULT_QUERIES, MAX_RECORDS, type QueryInput } from './normalize';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
-
-/**
- * POST /api/sync — Scheduled Actor runs → Apify Dataset → `opportunities_cache`.
- *
- * Auth: `Authorization: Bearer <CRON_SECRET>`. Nothing else. Header-presence
- * checks are not authentication and are deliberately not supported.
- *
- * Body: ignored for ingestion. The dataset id and Apify token are server
- * configuration only, so a compromised caller cannot redirect the sync at an
- * arbitrary dataset.
- *
- * The body IS read for an optional `queries` passthrough when
- * `?trigger=actor` is set, so an operator can kick off a targeted crawl
- * ("software internship Nigeria") without redeploying. It can only *narrow* what
- * the actor looks for; it can never redirect the write target.
- *
- * Normalisation, URL sanitisation, skill canonicalisation and multi-source
- * deduplication all live in `./normalize` and are unit-tested in
- * `tests/sync-normalize.test.ts`.
- */
-
-const APIFY_TOKEN = process.env.APIFY_TOKEN;
-const APIFY_DATASET_ID = process.env.APIFY_DATASET_ID || '7vWfQxcWXaL9qJShK';
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-/** Re-exported so the actor schedule doc and the route agree on the contract. */
 export { DEFAULT_QUERIES, MAX_RECORDS };
 
-export async function POST(request: Request) {
-  const auth = authorizeCronRequest(request, { allowServiceRole: true });
-  if (!auth.ok) {
-    return NextResponse.json({ error: auth.error, reason: auth.reason }, { status: auth.status });
-  }
+const APIFY_API = 'https://api.apify.com/v2';
+const DATASET_ID_PATTERN = /^[a-zA-Z0-9]{6,80}$/;
 
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    return NextResponse.json(
-      { error: 'Supabase service role not configured (NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)' },
-      { status: 500 }
-    );
+async function apifyFetch(url: string, token: string, init: RequestInit = {}) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await withTimeout(fetch(url, {
+        ...init,
+        headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
+        cache: 'no-store',
+      }), attempt === 0 ? 20000 : 30000, 'Apify request');
+      if (response.ok) return response;
+      if (response.status === 429 || response.status >= 500) {
+        lastError = new Error(`Apify status ${response.status}`);
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        continue;
+      }
+      throw new Error(`Apify status ${response.status}`);
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    }
   }
-  if (!APIFY_TOKEN) {
-    return NextResponse.json({ error: 'APIFY_TOKEN not configured' }, { status: 500 });
+  throw lastError instanceof Error ? lastError : new Error('Apify request failed');
+}
+
+async function readOptionalQueryInput(request: Request): Promise<{ ok: true; value: QueryInput } | { ok: false; response: Response }> {
+  const raw = await request.text();
+  if (!raw.trim()) return { ok: true, value: {} };
+  if (raw.length > 16384) return { ok: false, response: NextResponse.json({ error: 'Sync request body is too large.' }, { status: 400 }) };
+  try {
+    const body = JSON.parse(raw) as Record<string, unknown>;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('object required');
+    const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').map((item) => item.slice(0, 80)).slice(0, 20) : undefined;
+    return { ok: true, value: { categories: strings(body.categories), locations: strings(body.locations), opportunityTypes: strings(body.opportunityTypes), extra: strings(body.queries) } };
+  } catch {
+    return { ok: false, response: NextResponse.json({ error: 'Sync body must be a JSON object with bounded query arrays.' }, { status: 400 }) };
   }
+}
+
+export async function POST(request: Request) {
+  const authorization = authorizeCronRequest(request, { allowServiceRole: true });
+  if (!authorization.ok) return NextResponse.json({ error: authorization.error }, { status: authorization.status });
+  const token = process.env.APIFY_TOKEN;
+  const configuredDataset = process.env.APIFY_DATASET_ID;
+  if (!token || !configuredDataset || !DATASET_ID_PATTERN.test(configuredDataset)) return NextResponse.json({ error: 'Apify dataset ingestion is not configured. APIFY_TOKEN and a valid APIFY_DATASET_ID are required.' }, { status: 503 });
+  const admin = createAdminClient();
+  if (!admin) return NextResponse.json({ error: 'Supabase service-role ingestion is not configured.' }, { status: 503 });
 
   const url = new URL(request.url);
   const trigger = url.searchParams.get('trigger');
-
-  // Optional: kick a targeted actor run before ingesting. Failures here are
-  // non-fatal — we still ingest whatever the dataset already holds.
-  let triggered: { ok: boolean; detail?: string } | null = null;
   if (trigger === 'actor') {
-    triggered = await triggerActorRun(request, url);
+    const actorId = process.env.APIFY_ACTOR_ID;
+    if (!actorId) return NextResponse.json({ error: 'APIFY_ACTOR_ID is required to start a discovery run.' }, { status: 503 });
+    const input = await readOptionalQueryInput(request);
+    if (!input.ok) return input.response;
+    const maxItems = Number(url.searchParams.get('maxItems') ?? MAX_RECORDS);
+    if (!Number.isInteger(maxItems) || maxItems < 1 || maxItems > MAX_RECORDS) return NextResponse.json({ error: `maxItems must be between 1 and ${MAX_RECORDS}.` }, { status: 400 });
+    try {
+      const response = await apifyFetch(`${APIFY_API}/acts/${encodeURIComponent(actorId)}/runs`, token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ queries: buildSearchQueries(input.value), maxItems }) });
+      const body = await response.json() as { data?: { id?: unknown; defaultDatasetId?: unknown; status?: unknown } };
+      const runId = body.data?.id;
+      const datasetId = body.data?.defaultDatasetId;
+      if (typeof runId !== 'string' || typeof datasetId !== 'string' || !DATASET_ID_PATTERN.test(datasetId)) return NextResponse.json({ error: 'Apify accepted the request but did not return a usable run and dataset identifier.' }, { status: 502 });
+      return NextResponse.json({ status: typeof body.data?.status === 'string' ? body.data.status : 'RUNNING', runId, datasetId, message: 'The new actor run has started. Ingest its returned dataset after the run completes; no existing dataset was claimed as newly synced.' }, { status: 202 });
+    } catch (error) {
+      console.error('[sync] actor start failed', error instanceof Error ? error.message : 'unknown error');
+      return NextResponse.json({ error: 'The Apify actor run could not be started.' }, { status: 502 });
+    }
   }
 
-  let items: unknown[] = [];
+  const requestedDataset = url.searchParams.get('datasetId');
+  if (requestedDataset && !DATASET_ID_PATTERN.test(requestedDataset)) return NextResponse.json({ error: 'Invalid datasetId.' }, { status: 400 });
+  const datasetId = requestedDataset || configuredDataset;
   try {
-    const res = await fetch(`https://api.apify.com/v2/datasets/${APIFY_DATASET_ID}/items`, {
-      headers: { Authorization: `Bearer ${APIFY_TOKEN}` },
-      cache: 'no-store',
-      signal: AbortSignal.timeout(60_000),
+    const response = await apifyFetch(`${APIFY_API}/datasets/${datasetId}/items?clean=true`, token);
+    const data: unknown = await response.json();
+    if (!Array.isArray(data)) return NextResponse.json({ error: 'The Apify dataset response was not an array.' }, { status: 502 });
+    if (data.length === 0) return NextResponse.json({ synced: 0, received: 0, rejected: 0, duplicates: { exact: 0, fuzzy: 0 }, message: 'The dataset is valid but contains no items.' });
+
+    const { rows, rejected, duplicates } = dedupeBatch(data as Record<string, unknown>[]);
+    if (rows.length === 0) return NextResponse.json({ synced: 0, received: Math.min(data.length, MAX_RECORDS), rejected, duplicates, message: 'No records satisfied the opportunity contract.' });
+
+    // Preserve first discovery and resolve canonical/strong-fingerprint matches
+    // against existing rows before writing. No schema-dropping retry is allowed.
+    const canonicalUrls = rows.map((row) => String(row.canonical_url)).slice(0, 200);
+    const fingerprints = rows.map((row) => row.dedupe_fingerprint).filter((value): value is string => typeof value === 'string').slice(0, 200);
+    const existingResult = await withTimeout(admin.from('opportunities_cache').select('application_url, canonical_url, dedupe_fingerprint, first_seen_at, discovered_at, source_platform, source_listing_id').or(`canonical_url.in.(${canonicalUrls.map((value) => JSON.stringify(value)).join(',')}),dedupe_fingerprint.in.(${fingerprints.map((value) => JSON.stringify(value)).join(',')})`), 8000, 'Existing opportunity dedupe read').catch(() => null);
+    if (!existingResult) return NextResponse.json({ error: 'Existing opportunities could not be checked for duplicates in time.' }, { status: 503 });
+    if (existingResult.error) return NextResponse.json({ error: 'The opportunity schema is unavailable or out of date. Apply all current migrations before syncing.' }, { status: 503 });
+
+    const existing = existingResult.data ?? [];
+    const byCanonical = new Map<string, Record<string, unknown>>();
+    const byFingerprint = new Map<string, Record<string, unknown>>();
+    for (const raw of existing) {
+      const row = raw as Record<string, unknown>;
+      if (typeof row.canonical_url === 'string') byCanonical.set(row.canonical_url, row);
+      if (typeof row.dedupe_fingerprint === 'string') byFingerprint.set(row.dedupe_fingerprint, row);
+    }
+    const prepared = rows.map((row) => {
+      const prior = byCanonical.get(String(row.canonical_url)) ?? (typeof row.dedupe_fingerprint === 'string' ? byFingerprint.get(row.dedupe_fingerprint) : undefined);
+      return prior ? { ...row, application_url: prior.application_url, first_seen_at: prior.first_seen_at ?? row.first_seen_at, discovered_at: prior.discovered_at ?? row.discovered_at } : row;
     });
-    if (!res.ok) {
-      const detail = (await res.text()).slice(0, 300);
-      return NextResponse.json({ error: `Apify responded ${res.status}`, detail }, { status: 502 });
-    }
-    const data: unknown = await res.json();
-    items = Array.isArray(data) ? data : [];
-  } catch (e) {
-    const message = e instanceof Error ? e.message : 'unknown error';
-    return NextResponse.json({ error: 'Apify fetch failed', detail: message }, { status: 502 });
-  }
+    const upsert = await withTimeout(admin.from('opportunities_cache').upsert(prepared, { onConflict: 'application_url' }), 15000, 'Opportunity upsert').catch(() => null);
+    if (!upsert) return NextResponse.json({ error: 'Opportunity persistence timed out.' }, { status: 503 });
+    if (upsert.error) return NextResponse.json({ error: 'Opportunity persistence failed. Check the database migration level and service-role permissions.' }, { status: 503 });
 
-  if (items.length === 0) {
-    return NextResponse.json({ synced: 0, rejected: 0, triggered, message: 'Apify dataset returned no items' });
-  }
-
-  const supabase = createAdminClient();
-  if (!supabase) {
-    return NextResponse.json({ error: 'Supabase service role not configured' }, { status: 500 });
-  }
-
-  // Normalise + sanitise + dedupe. One malformed record cannot fail the batch.
-  const { rows, rejected, duplicates } = dedupeBatch(items as Record<string, unknown>[]);
-
-  if (rows.length === 0) {
-    return NextResponse.json({ synced: 0, rejected, duplicates, triggered, message: 'No usable records' });
-  }
-
-  // Batched upsert — a single statement, not one round-trip per record.
-  // `application_url` is the primary key, so the DB is the final dedupe backstop.
-  let { error } = await supabase.from('opportunities_cache').upsert(rows, { onConflict: 'application_url' });
-  if (error && (error.message.includes('column') || error.code === 'PGRST204')) {
-    // Graceful degradation for databases that predate 20260927_sync_ingest_columns.sql.
-    // Strip extended columns (source_platform, description, discovery_query) and retry.
-    console.warn('[sync] Full schema upsert failed, retrying with base schema.sql columns:', error.message);
-    const baseRows = rows.map((r: any) => {
-      const copy = { ...r };
-      delete copy.source_platform;
-      delete copy.description;
-      delete copy.discovery_query;
-      return copy;
-    });
-    const retry = await supabase.from('opportunities_cache').upsert(baseRows, { onConflict: 'application_url' });
-    error = retry.error;
-  }
-
-  if (error) {
-    return NextResponse.json({ error: 'Supabase upsert failed', detail: error.message }, { status: 500 });
-  }
-
-  return NextResponse.json({
-    synced: rows.length,
-    received: Math.min(items.length, MAX_RECORDS),
-    rejected,
-    duplicates,
-    triggered,
-  });
-}
-
-/**
- * Ask Apify to start a run with explicit discovery queries.
- *
- * This is what turns the pipeline from "crawl a fixed list of boards" into
- * query-driven discovery. The queries come from the request body (so an
- * operator can search for "remote developer fellowship" without a redeploy) and
- * fall back to the standing set in `./normalize`.
- */
-async function triggerActorRun(
-  request: Request,
-  url: URL
-): Promise<{ ok: boolean; detail?: string }> {
-  const actorId = process.env.APIFY_ACTOR_ID;
-  if (!actorId) return { ok: false, detail: 'APIFY_ACTOR_ID not configured' };
-
-  let input: QueryInput = {};
-  try {
-    const body = await request.json();
-    if (body && typeof body === 'object') {
-      const b = body as Record<string, unknown>;
-      input = {
-        categories: Array.isArray(b.categories) ? (b.categories as string[]) : undefined,
-        locations: Array.isArray(b.locations) ? (b.locations as string[]) : undefined,
-        opportunityTypes: Array.isArray(b.opportunityTypes) ? (b.opportunityTypes as string[]) : undefined,
-        extra: Array.isArray(b.queries) ? (b.queries as string[]) : undefined,
-      };
-    }
-  } catch {
-    // No body: use the standing query set.
-  }
-
-  const queries = buildSearchQueries(input);
-
-  try {
-    const res = await fetch(
-      `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?token=${encodeURIComponent(APIFY_TOKEN!)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ queries, maxItems: Number(url.searchParams.get('maxItems') ?? 200) }),
-        signal: AbortSignal.timeout(30_000),
-      }
-    );
-    if (!res.ok) {
-      return { ok: false, detail: `Apify actor run rejected with ${res.status}` };
-    }
-    return { ok: true, detail: `${queries.length} queries dispatched` };
-  } catch (e) {
-    return { ok: false, detail: e instanceof Error ? e.message : 'unknown error' };
+    const today = new Date().toISOString().slice(0, 10);
+    const expired = await withTimeout(admin.from('opportunities_cache').update({ is_active: false, last_checked_at: new Date().toISOString() }).eq('record_kind', 'opportunity').eq('is_active', true).lt('deadline', today), 8000, 'Expire opportunities').catch(() => null);
+    if (!expired || expired.error) return NextResponse.json({ synced: prepared.length, received: Math.min(data.length, MAX_RECORDS), rejected, duplicates, warning: 'Listings were stored, but expired listings could not be deactivated.' }, { status: 207 });
+    return NextResponse.json({ synced: prepared.length, received: Math.min(data.length, MAX_RECORDS), rejected, duplicates, datasetId, expiredDeactivated: expired.count ?? null });
+  } catch (error) {
+    console.error('[sync] ingestion failed', error instanceof Error ? error.message : 'unknown error');
+    return NextResponse.json({ error: 'Apify or opportunity persistence is temporarily unavailable.' }, { status: 502 });
   }
 }
 
 export async function GET() {
-  return NextResponse.json(
-    { error: 'Use POST with Authorization: Bearer <CRON_SECRET>' },
-    { status: 405 }
-  );
+  return NextResponse.json({ error: 'Use POST with Authorization: Bearer <CRON_SECRET>. Actor runs require ?trigger=actor.' }, { status: 405, headers: { Allow: 'POST' } });
 }

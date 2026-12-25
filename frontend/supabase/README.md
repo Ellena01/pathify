@@ -6,8 +6,8 @@
 
 ## 2. Enable Email Confirmation
 Settings → Authentication → Email Auth:
-- For MVP to avoid `5/hour` rate limits on free tier, **uncheck** `Enable email confirmations` (recommended). Then signup auto-logs in and goes to `/dashboard` without email. Keep Supabase default SMTP for now.
-- If you keep confirmations ON (spec), set `Site URL` to your Vercel deployment (e.g., https://pathify.vercel.app) and add Redirect URLs: `https://pathify.vercel.app/auth/callback` and `http://localhost:3000/auth/callback`. Note: keep confirmations ON will trigger `over_email_send_rate_limit` quickly on free tier.
+- For production, keep email confirmations enabled and configure custom SMTP. For a controlled development project only, confirmations may be disabled. Never use disabled confirmations as a production substitute for working email delivery.
+- If you keep confirmations ON (spec), set `Site URL` to your Vercel deployment (e.g., https://pathify-iq.vercel.app) and add Redirect URLs: `https://pathify-iq.vercel.app/auth/callback` and `http://localhost:3000/auth/callback`. Note: keep confirmations ON will trigger `over_email_send_rate_limit` quickly on free tier.
 - Frontend `app/signup/page.tsx` already handles both: if session exists auto-push to `/dashboard`, else shows “check email”.
 
 ## 3. Run Schema
@@ -24,6 +24,7 @@ with RLS policies.
 5. `supabase/migrations/20260926_hardening_passport_v2.sql` — **required.** Closes the world-writable `opportunities_cache` update policy, revokes the unauthenticated `generate_share_slug` RPC, moves passports to `PYF-XXXXX-C`, adds `first_seen_at`, the `saved_jobs` UPDATE policy, `user_opportunity_matches`, and the admin audit log.
 6. `supabase/migrations/20260927_sync_ingest_columns.sql` — **required for ingestion.** Adds the `opportunities_cache` columns `/api/sync` writes (`source_platform`, `verification_status`, …) so pushes stop failing on a missing column.
 7. `supabase/migrations/20260928_two_universes_connections.sql` — **required for the two-universe release.** `account_type` (individual vs organization) plus org columns, the `connections` graph with DB-owned labels and frozen parties, `outreach_messages`, the `handle_new_user()` rewrite, the GIN index on `skills_required` that backs the match ladder, and a ~40-row `registry` seed so a fresh database never opens on an empty feed.
+8. Apply every `20261225_*.sql` migration in filename order, including `20261225_security_application_navigator.sql` and `20261225_auth_readiness.sql`. See `../AUTHENTICATION.md` for the complete production authentication checklist.
 
 Verify:
 ```sql
@@ -43,7 +44,7 @@ APIFY_DATASET_ID=7vWfQxcWXaL9qJShK
 CRON_SECRET=<generate: openssl rand -hex 32>
 RESEND_API_KEY=re_... # for alerts@pathify.app daily digest
 ALERTS_FROM_EMAIL=Pathify <alerts@pathify.app>
-NEXT_PUBLIC_SITE_URL=https://pathify.app
+NEXT_PUBLIC_SITE_URL=https://pathify-iq.vercel.app
 # Optional BEST LLM (Apify Actor env also):
 GEMINI_API_KEY=...  # or OPENAI_API_KEY
 ```

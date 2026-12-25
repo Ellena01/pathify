@@ -31,6 +31,7 @@ create extension if not exists "pgcrypto";
 -- ---------------------------------------------------------------------------
 drop policy if exists "opportunities_service_update" on public.opportunities_cache;
 drop policy if exists "opportunities_service_insert" on public.opportunities_cache;
+drop policy if exists "opportunities_service_delete" on public.opportunities_cache;
 drop policy if exists "opportunities_public_read" on public.opportunities_cache;
 
 -- Public read stays: the catalog is intentionally browsable, and the
@@ -305,7 +306,11 @@ grant execute on function public.generate_share_slug(uuid) to service_role;
 -- Kept as a function rather than a table grant so the anon role can never
 -- select the whole user_profiles row (metadata, email-linked fields, etc).
 -- ---------------------------------------------------------------------------
-create or replace function public.get_public_passport(slug text)
+-- PostgreSQL cannot change a table function's OUT columns in place. The
+-- earlier public projection is intentionally superseded by this safer,
+-- column-limited version that includes jurisdiction.
+drop function if exists public.get_public_passport(text);
+create function public.get_public_passport(slug text)
 returns table (
   passport_id text,
   name text,
