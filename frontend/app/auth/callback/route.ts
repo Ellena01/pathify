@@ -1,60 +1,103 @@
-import { NextResponse } from 'next/server';
-import { createClient } from '@/utils/supabase/server';
+import { NextResponse, type NextRequest } from 'next/server';
+import { createServerClient, type CookieOptions } from '@supabase/ssr';
 import { getSupabasePublicConfig } from '@/utils/supabase/config';
-import { withTimeout } from '@/lib/http';
-import { safeLocalRedirect } from '@/lib/auth/redirects';
+import { createTimeoutFetch, isTransientNetworkError, withTimeout } from '@/lib/http';
+import { safePostAuthRedirect } from '@/lib/auth/redirects';
 import { resolvePostAuthPath } from '@/lib/universe';
+import { getConfiguredSiteOrigin, PRODUCTION_SITE_URL } from '@/lib/site-url';
 
 export const runtime = 'nodejs';
 
-const NO_STORE = { 'Cache-Control': 'no-store, private' } as const;
+const NO_STORE = { 'Cache-Control': 'no-store, private, max-age=0' } as const;
 
-function localRedirect(request: Request, path: string): NextResponse {
-  // The origin supplied by Next is used only for the redirect response. The
-  // target path is independently constrained to a single leading slash.
-  const origin = new URL(request.url).origin;
-  const safe = safeLocalRedirect(path) ?? '/login';
-  return NextResponse.redirect(new URL(safe, origin), { status: 307, headers: NO_STORE });
+type PendingCookie = { name: string; value: string; options: CookieOptions };
+
+function responseOrigin(request: NextRequest): string {
+  const requestOrigin = request.nextUrl.origin;
+  const configured = getConfiguredSiteOrigin();
+  if (configured && (requestOrigin === configured || process.env.VERCEL_ENV === 'production')) return configured;
+  if (process.env.VERCEL_ENV === 'production') return PRODUCTION_SITE_URL;
+  const url = new URL(requestOrigin);
+  if (url.hostname === '0.0.0.0') return `http://localhost${url.port ? `:${url.port}` : ''}`;
+  return requestOrigin;
 }
 
-export async function GET(request: Request) {
-  const url = new URL(request.url);
+function localRedirect(request: NextRequest, path: string, cookies: PendingCookie[]): NextResponse {
+  const safe = path.startsWith('/') && !path.startsWith('//') && !path.startsWith('/\\') ? path : '/login';
+  const response = NextResponse.redirect(new URL(safe, responseOrigin(request)), { status: 307, headers: NO_STORE });
+  for (const cookie of cookies) response.cookies.set(cookie.name, cookie.value, cookie.options);
+  return response;
+}
+
+function errorRedirect(request: NextRequest, code: string, cookies: PendingCookie[] = []): NextResponse {
+  return localRedirect(request, `/auth/error?code=${encodeURIComponent(code)}`, cookies);
+}
+
+export async function GET(request: NextRequest) {
+  const url = request.nextUrl;
   const code = url.searchParams.get('code');
-  const next = safeLocalRedirect(url.searchParams.get('next'));
+  const requestedNext = url.searchParams.get('next');
+  const recovery = requestedNext === '/auth/reset-password';
+  const next = recovery ? requestedNext : safePostAuthRedirect(requestedNext);
+  const pendingCookies: PendingCookie[] = [];
 
   if (url.searchParams.get('error') || url.searchParams.get('error_code')) {
-    return localRedirect(request, '/auth/error?code=confirmation_failed');
+    return errorRedirect(request, 'confirmation_failed', pendingCookies);
   }
-  if (!code) return localRedirect(request, '/auth/error?code=confirmation_link_invalid');
-  if (!getSupabasePublicConfig()) return localRedirect(request, '/auth/error?code=auth_not_configured');
+  if (!code) return errorRedirect(request, 'confirmation_link_invalid', pendingCookies);
+  const config = getSupabasePublicConfig();
+  if (!config) return errorRedirect(request, 'auth_not_configured', pendingCookies);
+
+  const secure = request.nextUrl.protocol === 'https:' || request.headers.get('x-forwarded-proto') === 'https';
+  const supabase = createServerClient(config.url, config.anonKey, {
+    global: { fetch: createTimeoutFetch(5000) },
+    auth: { autoRefreshToken: false, detectSessionInUrl: false },
+    cookieOptions: { sameSite: 'lax', secure },
+    cookies: {
+      getAll() { return request.cookies.getAll(); },
+      setAll(cookiesToSet) {
+        for (const cookie of cookiesToSet) {
+          pendingCookies.push(cookie);
+          request.cookies.set(cookie.name, cookie.value);
+        }
+      },
+    },
+  });
 
   try {
-    const supabase = await createClient();
-    const exchanged = await withTimeout(supabase.auth.exchangeCodeForSession(code), 5000, 'Auth callback exchange').catch(() => null);
-    if (!exchanged || exchanged.error) return localRedirect(request, '/auth/error?code=confirmation_failed');
+    const exchanged = await withTimeout(
+      supabase.auth.exchangeCodeForSession(code),
+      5000,
+      'Auth callback exchange'
+    );
+    if (exchanged.error) {
+      return errorRedirect(request, isTransientNetworkError(exchanged.error) ? 'auth_unavailable' : 'confirmation_failed', pendingCookies);
+    }
 
-    const userResult = await withTimeout(supabase.auth.getUser(), 5000, 'Auth callback user verification').catch(() => null);
-    if (!userResult || userResult.error || !userResult.data.user) return localRedirect(request, '/auth/error?code=session_verification_failed');
+    const userResult = await withTimeout(supabase.auth.getUser(), 5000, 'Auth callback user verification');
+    if (userResult.error || !userResult.data.user) {
+      return errorRedirect(request, isTransientNetworkError(userResult.error) ? 'auth_unavailable' : 'session_verification_failed', pendingCookies);
+    }
 
-    // Recovery links must return to the password form, regardless of universe.
-    if (next === '/auth/reset-password') return localRedirect(request, next);
+    if (recovery) return localRedirect(request, '/auth/reset-password', pendingCookies);
 
     const user = userResult.data.user;
     const profileResult = await withTimeout(
       supabase.from('user_profiles').select('account_type, onboarding_completed').eq('id', user.id).maybeSingle(),
       5000,
       'Auth callback profile lookup'
-    ).catch(() => null);
+    );
+    if (profileResult.error) {
+      return errorRedirect(request, isTransientNetworkError(profileResult.error) ? 'auth_unavailable' : 'profile_unavailable', pendingCookies);
+    }
+    if (!profileResult.data) return errorRedirect(request, 'profile_missing', pendingCookies);
 
-    if (!profileResult || profileResult.error) return localRedirect(request, '/auth/error?code=profile_unavailable');
-    if (!profileResult.data) return localRedirect(request, '/onboarding');
-    const profile = profileResult.data;
     return localRedirect(request, resolvePostAuthPath({
       next,
-      accountType: profile.account_type,
-      onboardingCompleted: Boolean(profile.onboarding_completed),
-    }));
-  } catch {
-    return localRedirect(request, '/auth/error?code=confirmation_failed');
+      accountType: profileResult.data.account_type,
+      onboardingCompleted: Boolean(profileResult.data.onboarding_completed),
+    }), pendingCookies);
+  } catch (error) {
+    return errorRedirect(request, isTransientNetworkError(error) ? 'auth_unavailable' : 'confirmation_failed', pendingCookies);
   }
 }

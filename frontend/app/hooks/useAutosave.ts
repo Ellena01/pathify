@@ -7,131 +7,88 @@ import { useUiStore, type AutosaveStatus } from '@/lib/ui-store';
 
 export type { AutosaveStatus };
 
-interface UseAutosaveOptions {
-  debounceMs?: number;
-  onSuccess?: () => void;
-  onError?: (error: Error) => void;
+interface UseAutosaveOptions { debounceMs?: number; onSuccess?: () => void; onError?: (error: Error) => void; }
+type ProfilePatch = Partial<CanonicalPassport>;
+
+function mergePatches(base: ProfilePatch, next: ProfilePatch): ProfilePatch {
+  return { ...base, ...next, ...(base.metadata || next.metadata ? { metadata: { ...(base.metadata ?? {}), ...(next.metadata ?? {}) } } : {}) };
 }
 
-async function saveProfilePatch(updates: Partial<CanonicalPassport>): Promise<Partial<CanonicalPassport>> {
+async function saveProfilePatch(updates: ProfilePatch): Promise<ProfilePatch> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const response = await fetch('/api/profile', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
-      signal: controller.signal,
-    });
+    const response = await fetch('/api/profile', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updates), signal: controller.signal });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok || !body.profile) {
-      throw new Error(typeof body.error === 'string' ? body.error : 'Your profile changes were not saved.');
-    }
-    return body.profile as Partial<CanonicalPassport>;
+    if (!response.ok || !body.profile) throw new Error(typeof body.error === 'string' ? body.error : 'Your profile changes were not saved.');
+    return body.profile as ProfilePatch;
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error('Your profile save timed out. Your edits have not been confirmed.');
-    }
+    if (error instanceof Error && error.name === 'AbortError') throw new Error('Your profile save timed out. Your edits have not been confirmed.');
+    if (error instanceof TypeError) throw new Error('The profile service could not be reached. Your edits are still on this page.');
     throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+  } finally { clearTimeout(timer); }
 }
 
-/**
- * Debounced, validated profile persistence. Server responses are authoritative:
- * the UI never marks a failed save successful or retries by dropping fields.
- */
+/** Debounced persistence with serialized requests and retained failed patches. */
 export function useProfileAutosave(options: UseAutosaveOptions = {}) {
   const { debounceMs = 1000, onSuccess, onError } = options;
   const [status, setStatus] = useState<AutosaveStatus>('idle');
   const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null);
   const [error, setError] = useState('');
-  const timerRef = useRef<NodeJS.Timeout | null>(null);
-  const pendingUpdatesRef = useRef<Partial<CanonicalPassport>>({});
-  const savingRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingUpdatesRef = useRef<ProfilePatch>({});
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
   const setProfile = useUserStore((state) => state.setProfile);
   const setAutosaveStatus = useUiStore((state) => state.setAutosaveStatus);
 
-  const performSave = useCallback(async (updates: Partial<CanonicalPassport>): Promise<boolean> => {
-    if (savingRef.current) {
-      pendingUpdatesRef.current = { ...pendingUpdatesRef.current, ...updates };
-      return false;
-    }
-    savingRef.current = true;
-    setStatus('saving');
-    setAutosaveStatus('saving');
-    setError('');
+  const performSave = useCallback(async (updates: ProfilePatch): Promise<boolean> => {
+    if (inFlightRef.current) { pendingUpdatesRef.current = mergePatches(pendingUpdatesRef.current, updates); return false; }
+    inFlightRef.current = true;
+    setStatus('saving'); setAutosaveStatus('saving'); setError('');
     try {
       const saved = await saveProfilePatch(updates);
-      setProfile(saved);
-      setStatus('saved');
-      setAutosaveStatus('saved');
-      setLastSavedAt(new Date());
-      onSuccess?.();
-      return true;
+      // Do not overwrite edits made while this request was in flight.
+      const hasPending = Object.keys(pendingUpdatesRef.current).length > 0;
+      setProfile(hasPending ? { ...saved, ...pendingUpdatesRef.current, metadata: { ...(saved.metadata ?? {}), ...(pendingUpdatesRef.current.metadata ?? {}) } } : saved);
+      if (mountedRef.current) { setStatus(hasPending ? 'saving' : 'saved'); setLastSavedAt(new Date()); }
+      setAutosaveStatus(hasPending ? 'saving' : 'saved'); onSuccess?.(); return true;
     } catch (cause) {
+      // Retain the exact failed patch so a retry never silently drops edits.
+      pendingUpdatesRef.current = mergePatches(updates, pendingUpdatesRef.current);
       const message = cause instanceof Error ? cause.message : 'Your profile changes were not saved.';
-      setError(message);
-      setStatus('error');
-      setAutosaveStatus('error');
-      onError?.(new Error(message));
-      return false;
+      if (mountedRef.current) { setError(message); setStatus('error'); }
+      setAutosaveStatus('error'); onError?.(new Error(message)); return false;
     } finally {
-      savingRef.current = false;
-      if (Object.keys(pendingUpdatesRef.current).length > 0) {
-        const pending = pendingUpdatesRef.current;
-        pendingUpdatesRef.current = {};
-        window.setTimeout(() => void performSave(pending), 0);
+      inFlightRef.current = false;
+      if (Object.keys(pendingUpdatesRef.current).length > 0 && status !== 'error') {
+        // Errors require an explicit retry; success flushes the serialized queue.
+        const retryNeeded = useUiStore.getState().autosaveStatus !== 'error';
+        if (retryNeeded) { const pending = pendingUpdatesRef.current; pendingUpdatesRef.current = {}; setTimeout(() => void performSave(pending), 0); }
       }
     }
-  }, [onError, onSuccess, setAutosaveStatus, setProfile]);
+  }, [onError, onSuccess, setAutosaveStatus, setProfile, status]);
 
-  const scheduleSave = useCallback((updates: Partial<CanonicalPassport>) => {
-    setProfile(updates);
-    pendingUpdatesRef.current = {
-      ...pendingUpdatesRef.current,
-      ...updates,
-      metadata: updates.metadata
-        ? { ...(pendingUpdatesRef.current.metadata ?? {}), ...updates.metadata }
-        : pendingUpdatesRef.current.metadata,
-    };
-    setStatus('saving');
-    setAutosaveStatus('saving');
-    setError('');
+  const scheduleSave = useCallback((updates: ProfilePatch) => {
+    setProfile(updates); pendingUpdatesRef.current = mergePatches(pendingUpdatesRef.current, updates);
+    setStatus('saving'); setAutosaveStatus('saving'); setError('');
     if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      const pending = pendingUpdatesRef.current;
-      pendingUpdatesRef.current = {};
-      void performSave(pending);
-    }, debounceMs);
+    timerRef.current = setTimeout(() => { timerRef.current = null; const pending = pendingUpdatesRef.current; pendingUpdatesRef.current = {}; void performSave(pending); }, debounceMs);
   }, [debounceMs, performSave, setAutosaveStatus, setProfile]);
 
-  const flushPending = useCallback(async (extra?: Partial<CanonicalPassport>): Promise<boolean> => {
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = null;
-    const merged = { ...pendingUpdatesRef.current, ...(extra ?? {}) };
-    pendingUpdatesRef.current = {};
+  const flushPending = useCallback(async (extra?: ProfilePatch): Promise<boolean> => {
+    if (timerRef.current) clearTimeout(timerRef.current); timerRef.current = null;
+    const merged = mergePatches(pendingUpdatesRef.current, extra ?? {}); pendingUpdatesRef.current = {};
     if (Object.keys(merged).length === 0) return true;
     return performSave(merged);
   }, [performSave]);
 
   useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      // There is no honest way to await a fetch during unmount. Leaving pending
-      // edits unsaved is preferable to firing an unobserved write. Explicit
-      // forms and onboarding call flushPending before navigation.
-    };
+    mountedRef.current = true;
+    const warn = (event: BeforeUnloadEvent) => { if (Object.keys(pendingUpdatesRef.current).length || inFlightRef.current) { event.preventDefault(); event.returnValue = ''; } };
+    window.addEventListener('beforeunload', warn);
+    return () => { mountedRef.current = false; window.removeEventListener('beforeunload', warn); if (timerRef.current) clearTimeout(timerRef.current); };
   }, []);
 
-  return {
-    status,
-    error,
-    lastSavedAt,
-    scheduleSave,
-    saveImmediately: performSave,
-    flushPending,
-  };
+  return { status, error, lastSavedAt, scheduleSave, saveImmediately: performSave, flushPending };
 }

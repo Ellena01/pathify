@@ -4,6 +4,6 @@ import { requireWorkspace } from '@/lib/auth/workspace';
 export const dynamic = 'force-dynamic';
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
-  await requireWorkspace('individual', '/dashboard');
-  return <AppShell>{children}</AppShell>;
+  const context = await requireWorkspace('individual', '/dashboard');
+  return <AppShell initialProfile={context.profile?.details ?? { account_type: 'individual' }}>{children}</AppShell>;
 }

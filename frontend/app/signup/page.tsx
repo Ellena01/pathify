@@ -3,7 +3,7 @@
 import { useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, ArrowRight, Building2, CheckCircle2, Loader2, User } from 'lucide-react';
-import { createOptionalClient } from '@/utils/supabase/client';
+import { useBrowserSupabase } from '@/lib/auth/use-browser-client';
 import { authRedirectUrl, friendlyAuthError } from '@/lib/auth/browser';
 import { AuthShell, AUTH_BUTTON, AUTH_INPUT, AUTH_LINK } from '@/components/auth/AuthShell';
 
@@ -20,14 +20,14 @@ export default function SignupPage() {
   const [loading, setLoading] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const supabase = createOptionalClient();
+  const { supabase, configurationMessage } = useBrowserSupabase();
 
   const handleSignup = async (event: FormEvent) => {
     event.preventDefault(); setErrorMsg(null); setInfoMsg(null);
     if (!role) { setErrorMsg('Choose an account type first.'); setStep(1); return; }
     if (name.trim().length < 2) return setErrorMsg(role === 'organization' ? 'Enter your organization name.' : 'Enter your full name.');
     if (password.length < 8) return setErrorMsg('Use at least 8 characters for your password.');
-    if (!supabase) return setErrorMsg('Authentication is not configured for this deployment. Contact the administrator.');
+    if (!supabase) return setErrorMsg(configurationMessage);
     setLoading(true);
     try {
       const { data, error } = await supabase.auth.signUp({
@@ -46,6 +46,7 @@ export default function SignupPage() {
 
   return (
     <AuthShell title={step === 1 ? 'Who is this account for?' : role === 'organization' ? 'Create your organization account' : 'Create your account'} description={step === 1 ? 'Choose your workspace. Individual accounts receive a private-first Passport; organizations manage consented talent discovery and outreach.' : 'Your profile is stored in your own private Supabase record.'} footer={<>Already have an account? <Link href="/login" className={AUTH_LINK}>Log in</Link></>}>
+      {!supabase && <p role="alert" className="mt-5 rounded-lg border border-amber-400/20 bg-amber-400/10 p-3 text-sm leading-relaxed text-amber-100">{configurationMessage}</p>}
       <div className="mt-5 h-1 overflow-hidden rounded-full bg-white/10" aria-label={`Step ${step} of 2`}><div className="h-full rounded-full bg-violet-500 transition-all" style={{ width: step === 1 ? '50%' : '100%' }} /></div>
       {step === 1 ? (
         <div className="mt-6 space-y-3">

@@ -3,7 +3,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { Loader2, LockKeyhole } from 'lucide-react';
-import { createOptionalClient } from '@/utils/supabase/client';
+import { useBrowserSupabase } from '@/lib/auth/use-browser-client';
 import { friendlyAuthError } from '@/lib/auth/browser';
 import { AuthShell, AUTH_BUTTON, AUTH_INPUT, AUTH_LINK } from '@/components/auth/AuthShell';
 
@@ -15,12 +15,12 @@ export default function ResetPasswordPage() {
   const [loading, setLoading] = useState(false);
   const [complete, setComplete] = useState(false);
   const [error, setError] = useState('');
-  const supabase = createOptionalClient();
+  const { supabase, configurationMessage } = useBrowserSupabase();
 
   useEffect(() => {
     let active = true;
     async function check() {
-      if (!supabase) { setError('Password reset is not configured for this deployment.'); setReady(true); return; }
+      if (!supabase) { setError(configurationMessage ?? 'Password reset is not configured for this deployment.'); setReady(true); return; }
       try {
         const { data, error: sessionError } = await supabase.auth.getUser();
         if (sessionError) throw sessionError;
@@ -30,7 +30,7 @@ export default function ResetPasswordPage() {
     }
     void check();
     return () => { active = false; };
-  }, [supabase]);
+  }, [supabase, configurationMessage]);
 
   async function submit(event: FormEvent) {
     event.preventDefault(); setError('');
@@ -41,6 +41,7 @@ export default function ResetPasswordPage() {
     try {
       const { error: updateError } = await supabase.auth.updateUser({ password });
       if (updateError) throw updateError;
+      await supabase.auth.signOut({ scope: 'local' });
       setComplete(true);
     } catch (cause) { setError(friendlyAuthError(cause, 'Your password could not be updated.')); }
     finally { setLoading(false); }

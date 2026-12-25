@@ -1,5 +1,7 @@
 import { redirect } from 'next/navigation';
 import type { User } from '@supabase/supabase-js';
+import type { CanonicalPassport } from '@/app/types/passport';
+import { profileForClient } from '@/lib/profile-validation';
 import { createClient } from '@/utils/supabase/server';
 import { getSupabasePublicConfig } from '@/utils/supabase/config';
 import { withTimeout } from '@/lib/http';
@@ -11,6 +13,7 @@ export interface WorkspaceProfile {
   id: string;
   account_type: AccountType;
   onboarding_completed: boolean;
+  details: Partial<CanonicalPassport>;
 }
 
 export interface WorkspaceContext {
@@ -35,7 +38,7 @@ async function loadProfile(
 ): Promise<WorkspaceProfile | null> {
   const { data, error } = await withTimeout(
     client.from('user_profiles')
-      .select('id, account_type, onboarding_completed')
+      .select('id, name, role, country, skills, goals, passport_id, passport_share_slug, is_passport_public, passport_issued_at, onboarding_completed, metadata, jurisdiction, is_admin, account_type, org_name, org_website, org_focus, org_skills, org_geo, alert_opt_in, alert_threshold')
       .eq('id', userId)
       .maybeSingle(),
     5000,
@@ -49,6 +52,7 @@ async function loadProfile(
     id: String(data.id),
     account_type: normalizeAccountType(data.account_type),
     onboarding_completed: Boolean(data.onboarding_completed),
+    details: profileForClient(data as Record<string, unknown>),
   };
 }
 
@@ -73,7 +77,7 @@ export async function requireWorkspace(
   if (session.status === 'unavailable') redirect(`/auth/error?code=${session.code}&next=${encodeURIComponent(next)}`);
 
   const profile = await loadProfile(client, session.user.id, next);
-  if (!profile) redirect('/onboarding');
+  if (!profile) redirect(`/auth/error?code=profile_missing&next=${encodeURIComponent(next)}`);
 
   const actualUniverse = universeOf(profile.account_type);
   if (actualUniverse !== expectedUniverse) redirect(homeFor(actualUniverse));

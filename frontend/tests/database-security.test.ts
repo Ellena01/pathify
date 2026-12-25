@@ -168,3 +168,22 @@ test('match persistence is self-only, bounded and requires active opportunities'
   });
   await assert.rejects(() => harness.asUser(PERSON, () => harness.query('select public.replace_own_matches($1)', [JSON.stringify([{ ...payload[0], opportunity_url: 'https://missing.example.test/no' }])])), /not active/i);
 });
+
+
+test('auth readiness exposes only boolean prerequisites and is callable by anon', async () => {
+  await harness.asAnon(async () => {
+    const result = await harness.query('select public.auth_readiness() as readiness');
+    const readiness = result.rows[0].readiness as Record<string, boolean>;
+    assert.deepEqual(readiness, {
+      profilesTable: true,
+      signupTrigger: true,
+      handleNewUserFunction: true,
+      profilesRlsEnabled: true,
+      selectPolicy: true,
+      insertPolicy: true,
+      updatePolicy: true,
+      requiredProfileColumns: true,
+    });
+    assert.ok(Object.values(readiness).every((value) => typeof value === 'boolean'));
+  });
+});

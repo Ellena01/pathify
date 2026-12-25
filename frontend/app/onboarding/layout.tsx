@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic';
 export default async function OnboardingLayout({ children }: { children: React.ReactNode }) {
   const { profile } = await requireAuthenticatedPage('/onboarding', {
     allowIncomplete: true,
-    allowMissingProfile: true,
+    allowMissingProfile: false,
   });
 
   if (profile?.onboarding_completed) redirect(homeFor(profile.account_type));

@@ -7,7 +7,8 @@ import { PageHeader } from '@/components/layout/PageHeader';
 import { OpportunityCard, type CardOpportunity } from '@/components/opportunities/OpportunityCard';
 import { usePrecomputedMatches, type MatchedOpportunity } from '@/app/hooks/usePrecomputedMatches';
 import { apiRequest } from '@/lib/client-api';
-import { normalizeOpportunity, type CatalogResponse, type Opportunity } from '@/lib/opportunities';
+import { type CatalogResponse, type Opportunity } from '@/lib/opportunities';
+import { matchedOpportunity } from '@/lib/match-card';
 import { TRACKER_STAGES, type TrackedOpportunity } from '@/lib/tracker';
 
 const TYPE_OPTIONS = [
@@ -15,19 +16,6 @@ const TYPE_OPTIONS = [
   ['internships', 'Internships'], ['fellowships', 'Fellowships'], ['scholarships', 'Scholarships'], ['grants', 'Grants'],
   ['startup_funding', 'Startup funding'], ['hackathons', 'Hackathons'], ['conferences', 'Conferences'], ['events', 'Events'],
 ] as const;
-
-function matchedOpportunity(row: MatchedOpportunity): CardOpportunity | null {
-  const opportunity = normalizeOpportunity({
-    ...row,
-    id: row.application_url,
-    record_kind: 'opportunity',
-    is_active: true,
-    first_seen_at: row.discovered_at,
-    work_mode: row.opportunity_type === 'jobs_remote' ? 'remote' : row.opportunity_type === 'jobs_hybrid' ? 'hybrid' : row.opportunity_type === 'jobs_onsite' ? 'onsite' : 'unknown',
-    requirements: row.requirements ?? {},
-  });
-  return opportunity ? { ...opportunity, match: row.match } : null;
-}
 
 function OpportunitiesInner() {
   const searchParams = useSearchParams();
@@ -68,7 +56,10 @@ function OpportunitiesInner() {
     } catch (cause) { setTrackerError(cause instanceof Error ? cause.message : 'Saved applications could not be loaded.'); }
   }, []);
 
-  useEffect(() => { void loadSaved(); }, [loadSaved]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void loadSaved(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadSaved]);
 
   useEffect(() => {
     if (scope !== 'catalog') return;

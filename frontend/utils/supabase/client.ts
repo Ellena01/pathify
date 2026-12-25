@@ -6,6 +6,15 @@ export function createClient() {
   const { url, anonKey } = requireSupabasePublicConfig();
   return createBrowserClient(url, anonKey, {
     global: { fetch: createTimeoutFetch(8000) },
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+    },
+    cookieOptions: {
+      sameSite: 'lax',
+      secure: typeof window !== 'undefined' && window.location.protocol === 'https:',
+    },
   });
 }
 

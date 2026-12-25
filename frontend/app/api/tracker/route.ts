@@ -147,6 +147,17 @@ async function updateApplication(body: Record<string, unknown>, userId: string, 
     update.priority = priority.value;
   }
   if (body.next_action !== undefined) update.next_action = parseNextAction(body.next_action);
+  if (body.title !== undefined || body.organization !== undefined || body.location !== undefined) {
+    const existing = await withTimeout(supabase.from('saved_jobs').select('job_data').eq('id', body.id).eq('user_id', userId).maybeSingle(), 5000, 'Manual application lookup').catch(() => null);
+    if (!existing || existing.error) return apiError('This application could not be checked.', 503);
+    if (!existing.data) return apiError('Application not found.', 404);
+    const currentData = existing.data.job_data && typeof existing.data.job_data === 'object' && !Array.isArray(existing.data.job_data) ? existing.data.job_data as Record<string, unknown> : {};
+    if (currentData.source !== 'user_entered') return apiError('Catalog application details come from the source listing and cannot be edited manually.', 409);
+    const title = body.title !== undefined ? (typeof body.title === 'string' ? body.title.trim() : '') : String(currentData.title ?? '');
+    if (!title || title.length > 200) return apiError('A manual application requires a title of 1–200 characters.', 400);
+    const optional = (value: unknown, max: number) => typeof value === 'string' ? value.trim().slice(0, max) || null : null;
+    update.job_data = { ...currentData, title, ...(body.organization !== undefined ? { organization: optional(body.organization, 160) } : {}), ...(body.location !== undefined ? { location: optional(body.location, 160) } : {}) };
+  }
   if (body.archived !== undefined) {
     if (typeof body.archived !== 'boolean') return apiError('archived must be a boolean.', 400);
     update.archived_at = body.archived ? new Date().toISOString() : null;

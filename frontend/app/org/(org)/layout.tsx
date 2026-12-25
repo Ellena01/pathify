@@ -4,6 +4,6 @@ import { requireWorkspace } from '@/lib/auth/workspace';
 export const dynamic = 'force-dynamic';
 
 export default async function OrgWorkspaceLayout({ children }: { children: React.ReactNode }) {
-  await requireWorkspace('org', '/org/dashboard');
-  return <AppShell>{children}</AppShell>;
+  const context = await requireWorkspace('org', '/org/dashboard');
+  return <AppShell initialProfile={context.profile?.details ?? { account_type: 'organization' }}>{children}</AppShell>;
 }

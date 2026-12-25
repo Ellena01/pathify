@@ -45,7 +45,7 @@ const projectSchema = z.object({
 
 const certificationSchema = z.object({
   id: z.string().min(1).max(80),
-  name: short,
+  name: short.refine((value) => value.length > 0, 'Certification needs a name'),
   issuer: short,
   year: z.string().trim().regex(/^(|\d{4}|present)$/i),
 }).strict();
@@ -57,14 +57,14 @@ export const passportMetadataSchema = z.object({
   certifications: z.array(certificationSchema).max(50).optional(),
   achievements: z.array(z.object({
     id: z.string().min(1).max(80),
-    title: short,
+    title: short.refine((value) => value.length > 0, 'Achievement needs a title'),
     organization: short.optional(),
     date: z.string().trim().max(30).optional(),
     description: z.string().trim().max(2000).optional(),
   }).strict()).max(50).optional(),
   milestones: z.array(z.object({
     id: z.string().min(1).max(80),
-    title: short,
+    title: short.refine((value) => value.length > 0, 'Milestone needs a title'),
     description: z.string().trim().max(2000).optional(),
     completed: z.boolean(),
     completedAt: z.string().trim().max(30).optional(),

@@ -21,6 +21,10 @@ export async function createClient() {
     global: {
       fetch: createTimeoutFetch(SUPABASE_SERVER_TIMEOUT_MS),
     },
+    cookieOptions: {
+      sameSite: 'lax',
+      secure: Boolean(process.env.VERCEL) || process.env.NEXT_PUBLIC_SITE_URL?.startsWith('https://') === true,
+    },
     cookies: {
       getAll() {
         return cookieStore.getAll();

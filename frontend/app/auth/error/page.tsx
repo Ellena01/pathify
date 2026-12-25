@@ -1,6 +1,10 @@
-import Link from 'next/link';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
+import { AuthErrorActions } from '@/components/auth/AuthErrorActions';
 import { safeLocalRedirect } from '@/lib/auth/redirects';
+
+function codeCanRetryDirectly(code: string): boolean {
+  return code === 'auth_unavailable' || code === 'auth_verification_failed';
+}
 
 const MESSAGES: Record<string, string> = {
   auth_not_configured: 'Pathify’s authentication service is not configured. The deployment administrator must set the Supabase URL and public anon key.',
@@ -8,6 +12,11 @@ const MESSAGES: Record<string, string> = {
   auth_verification_failed: 'We could not safely verify your session. Please try again; no private information has been exposed.',
   profile_unavailable: 'Your account is signed in, but its profile could not be loaded. Please retry rather than signing in repeatedly.',
   auth_code_error: 'The confirmation link could not be used. It may have expired or already been used.',
+  confirmation_failed: 'The confirmation or password-reset link could not be used. It may have expired, already been used, or been opened in a different browser.',
+  confirmation_link_invalid: 'The authentication link is incomplete. Open the latest link from your email or request a new one.',
+  session_verification_failed: 'Your sign-in could not be verified safely. No session was trusted; please try signing in again.',
+  profile_missing: 'Your account exists, but its profile was not created. The Supabase signup trigger or database migrations need administrator attention.',
+  confirmation_required: 'Confirm your email address using the link sent by Supabase before signing in.',
 };
 
 export default async function AuthErrorPage({
@@ -18,7 +27,7 @@ export default async function AuthErrorPage({
   const params = await searchParams;
   const message = MESSAGES[params.code ?? ''] ?? 'Authentication could not be completed safely. Please try again.';
   const next = safeLocalRedirect(params.next) ?? '/dashboard';
-  const retryHref = `/login?next=${encodeURIComponent(next)}`;
+  const retryHref = codeCanRetryDirectly(params.code ?? '') ? next : `/login?next=${encodeURIComponent(next)}`;
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-zinc-950 px-5 py-12 text-white">
@@ -26,14 +35,7 @@ export default async function AuthErrorPage({
         <AlertTriangle className="h-7 w-7 text-amber-300" aria-hidden="true" />
         <h1 className="mt-4 text-2xl font-semibold">Authentication needs attention</h1>
         <p className="mt-3 text-sm leading-6 text-zinc-400">{message}</p>
-        <div className="mt-6 flex flex-wrap gap-3">
-          <Link href={retryHref} className="inline-flex items-center gap-2 rounded-lg bg-violet-500 px-4 py-2.5 text-sm font-semibold hover:bg-violet-400">
-            <RefreshCw className="h-4 w-4" aria-hidden="true" /> Sign in / retry
-          </Link>
-          <Link href="/" className="rounded-lg border border-white/10 px-4 py-2.5 text-sm text-zinc-300 hover:text-white">
-            Return home
-          </Link>
-        </div>
+        <AuthErrorActions code={params.code ?? ''} next={next} retryHref={retryHref} />
       </div>
     </main>
   );

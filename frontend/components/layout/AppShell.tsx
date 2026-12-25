@@ -1,200 +1,68 @@
 'use client';
 
-import React, { useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { X } from 'lucide-react';
-
+import { AlertCircle, Loader2, X } from 'lucide-react';
 import { Sidebar } from './Sidebar';
 import { MobileHeader } from './MobileHeader';
 import { MobileNavigation } from './MobileNavigation';
 import { MainCanvas } from './MainCanvas';
 import { SidebarProvider, useSidebar } from './SidebarContext';
-import { createClient } from '@/utils/supabase/client';
 import { useUserStore } from '@/app/store';
-import { homeFor, universeOf, universeOfRoute } from '@/lib/universe';
-import {
-  SIDEBAR_WIDTH_COLLAPSED,
-  SIDEBAR_WIDTH_EXPANDED,
-} from '@/lib/navigation';
+import { homeFor, universeOf, universeOfRoute, type AccountType } from '@/lib/universe';
+import { apiRequest } from '@/lib/client-api';
+import type { CanonicalPassport } from '@/app/types/passport';
+import { SIDEBAR_WIDTH_COLLAPSED, SIDEBAR_WIDTH_EXPANDED } from '@/lib/navigation';
 
-/**
- * The unified application shell.
- *
- * Rendered once per universe by `app/(app)/layout.tsx` (talent) and by
- * `app/org/(org)/layout.tsx` (organisation), rather than imported by every
- * page, which is how the layout had drifted between routes. Both layouts get
- * identical chrome; the nav groups, home brand and footer differ by universe
- * through `navGroupsFor(account_type)`.
- *
- * Authentication and the onboarding gate are enforced in
- * `utils/supabase/middleware.ts`. The redirect below is not an access-control
- * check — middleware already performed one — it is a consistency guard for a
- * profile whose universe disagrees with the shell it is being drawn inside.
- *
- * Its only jobs are chrome (sidebar, mobile drawer, bottom bar) and hydrating
- * the client-side profile cache that the passport chip and completeness meter
- * read from.
- */
+interface AppShellProps { children: React.ReactNode; initialProfile: Partial<CanonicalPassport> }
 
-interface AppShellProps {
-  children: React.ReactNode;
-}
-
-function AppShellContent({ children }: AppShellProps) {
+function AppShellContent({ children, initialProfile }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
   const { isSidebarOpen, closeSidebar, isSidebarCollapsed } = useSidebar();
-  const accountType = useUserStore((s) => s.account_type);
-  const isHydrated = useUserStore((s) => s.isHydrated);
+  const accountType = useUserStore((state) => state.account_type);
+  const isHydrated = useUserStore((state) => state.isHydrated);
+  const [profileError, setProfileError] = useState('');
+  const [retrying, setRetrying] = useState(false);
 
-  // Belt and braces on top of the middleware: if a hydrated profile lands in
-  // the other universe's shell (stale session, failed redirect, a profile that
-  // was switched server-side) it is sent back to its own home rather than being
-  // shown someone else's app. The check is route-vs-account, not
-  // "is this an org", because this shell renders both universes — the talent
-  // shell under `app/(app)` and the organisation shell under `app/org/(org)`.
+  const refreshProfile = useCallback(async () => {
+    setRetrying(true); setProfileError('');
+    try {
+      const body = await apiRequest<{ profile: Partial<CanonicalPassport> }>('/api/profile');
+      if (!body.profile?.id) throw new Error('The profile response was incomplete.');
+      useUserStore.getState().hydrate(body.profile);
+    } catch (cause) { setProfileError(cause instanceof Error ? cause.message : 'Your profile could not be refreshed.'); }
+    finally { setRetrying(false); }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { useUserStore.getState().hydrate(initialProfile); void refreshProfile(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialProfile, refreshProfile]);
   useEffect(() => {
     if (!isHydrated) return;
-    if (universeOfRoute(pathname) !== universeOf(accountType)) {
-      router.replace(homeFor(accountType));
-    }
+    if (universeOfRoute(pathname) !== universeOf(accountType)) router.replace(homeFor(accountType));
   }, [isHydrated, accountType, pathname, router]);
-
-  // Close the mobile drawer on navigation.
-  useEffect(() => {
-    closeSidebar();
-  }, [pathname, closeSidebar]);
-
-  // Lock body scroll behind the open drawer.
+  useEffect(() => { closeSidebar(); }, [pathname, closeSidebar]);
   useEffect(() => {
     if (!isSidebarOpen) return;
     const previous = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = previous;
-    };
+    return () => { document.body.style.overflow = previous; };
   }, [isSidebarOpen]);
 
-  // Hydrate the profile cache once per session. This is a cache fill, not an
-  // access-control decision.
-  useEffect(() => {
-    let cancelled = false;
-
-    async function hydrateProfile() {
-      try {
-        const supabase = createClient();
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        if (!user || cancelled) return;
-
-        const { data: profile } = await supabase
-          .from('user_profiles')
-          .select(
-            'id, name, role, country, skills, goals, passport_id, passport_share_slug, is_passport_public, passport_issued_at, onboarding_completed, metadata, jurisdiction, is_admin, account_type, org_name, org_website, org_focus, org_skills, org_geo'
-          )
-          .eq('id', user.id)
-          .maybeSingle();
-
-        if (!profile || cancelled) return;
-
-        useUserStore.getState().hydrate({
-          id: profile.id,
-          name: profile.name || user.user_metadata?.name || '',
-          role: profile.role || '',
-          country: profile.country || user.user_metadata?.country || '',
-          skills: profile.skills || [],
-          goals: profile.goals || [],
-          passport_id: profile.passport_id,
-          passport_share_slug: profile.passport_share_slug,
-          is_passport_public: profile.is_passport_public,
-          passport_issued_at: profile.passport_issued_at,
-          onboarding_completed: Boolean(profile.onboarding_completed),
-          metadata: profile.metadata || {},
-          jurisdiction: profile.jurisdiction ?? null,
-          isAdmin: Boolean(profile.is_admin),
-          // Defaults to 'individual' when the column is absent, so an
-          // unmigrated database keeps rendering the talent surface.
-          account_type: profile.account_type ?? 'individual',
-          org_name: profile.org_name ?? null,
-          org_website: profile.org_website ?? null,
-          org_focus: profile.org_focus ?? [],
-          org_skills: profile.org_skills ?? [],
-          org_geo: profile.org_geo ?? [],
-        });
-      } catch {
-        // A failed cache fill must never block rendering. The server-rendered
-        // surfaces remain authoritative.
-      }
-    }
-
-    hydrateProfile();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  return (
-    <div className="min-h-screen bg-zinc-950 text-white relative selection:bg-violet-500/30">
-      {/* Desktop sidebar.
-          Width here MUST match the <aside> in Sidebar.tsx and the margin in
-          MainCanvas.tsx. They previously disagreed (256 / 272 / 256), so the
-          sidebar's background and border painted 16px over the content. */}
-      <div
-        className={`hidden lg:block fixed top-0 left-0 h-screen z-30 transition-all duration-300 ease-in-out overflow-hidden ${
-          isSidebarCollapsed ? SIDEBAR_WIDTH_COLLAPSED : SIDEBAR_WIDTH_EXPANDED
-        }`}
-      >
-        <Sidebar />
+  return <div className="relative min-h-screen bg-zinc-950 text-white selection:bg-violet-500/30">
+    <div className={`fixed left-0 top-0 z-30 hidden h-screen overflow-hidden transition-all duration-300 ease-in-out lg:block ${isSidebarCollapsed ? SIDEBAR_WIDTH_COLLAPSED : SIDEBAR_WIDTH_EXPANDED}`}><Sidebar /></div>
+    <div className={`fixed inset-0 z-50 transition-opacity duration-300 lg:hidden ${isSidebarOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'}`}>
+      <div className="fixed inset-0 bg-black/75 backdrop-blur-sm" onClick={closeSidebar} aria-hidden="true" />
+      <div role="dialog" aria-modal="true" aria-label="Navigation drawer" className={`fixed bottom-0 left-0 top-0 z-50 flex w-72 max-w-[85vw] flex-col border-r border-white/[0.08] bg-zinc-950 shadow-2xl transition-transform duration-300 ease-out ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
+        <button type="button" onClick={closeSidebar} aria-label="Close navigation drawer" className="absolute right-3 top-4 z-20 rounded-lg p-2 text-zinc-400 hover:bg-white/[0.06] hover:text-white"><X className="h-5 w-5" /></button><Sidebar onCloseMobile={closeSidebar} />
       </div>
-
-      {/* Mobile drawer */}
-      <div
-        className={`lg:hidden fixed inset-0 z-50 transition-opacity duration-300 ${
-          isSidebarOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        <div
-          className="fixed inset-0 bg-black/75 backdrop-blur-sm transition-opacity"
-          onClick={closeSidebar}
-          aria-hidden="true"
-        />
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Navigation drawer"
-          className={`fixed top-0 bottom-0 left-0 w-72 max-w-[85vw] bg-zinc-950 shadow-2xl z-50 flex flex-col transform transition-transform duration-300 ease-out border-r border-white/[0.08] ${
-            isSidebarOpen ? 'translate-x-0' : '-translate-x-full'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={closeSidebar}
-            aria-label="Close navigation drawer"
-            className="absolute top-4 right-3 p-2 text-[#8B8B96] hover:text-white rounded-lg hover:bg-white/[0.06] transition-colors z-20"
-          >
-            <X className="w-5 h-5" />
-          </button>
-          <Sidebar onCloseMobile={closeSidebar} />
-        </div>
-      </div>
-
-      <MainCanvas>
-        <MobileHeader />
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 lg:pb-8">
-          {children}
-        </main>
-      </MainCanvas>
-
-      <MobileNavigation />
     </div>
-  );
+    <MainCanvas><MobileHeader />{profileError && <div role="alert" className="mx-auto mt-4 flex max-w-7xl items-center justify-between gap-4 rounded-lg border border-amber-400/20 bg-amber-400/10 px-4 py-3 text-sm text-amber-200"><span className="flex items-center gap-2"><AlertCircle className="h-4 w-4 shrink-0" />{profileError}</span><button type="button" disabled={retrying} onClick={() => void refreshProfile()} className="inline-flex shrink-0 items-center gap-1 underline disabled:opacity-50">{retrying && <Loader2 className="h-3 w-3 animate-spin" />}Retry</button></div>}<main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 pb-24 sm:px-6 sm:py-8 lg:px-8 lg:pb-8">{children}</main></MainCanvas><MobileNavigation />
+  </div>;
 }
 
-export function AppShell({ children }: AppShellProps) {
-  return (
-    <SidebarProvider>
-      <AppShellContent>{children}</AppShellContent>
-    </SidebarProvider>
-  );
+export function AppShell({ children, initialProfile }: AppShellProps) {
+  return <SidebarProvider><AppShellContent initialProfile={initialProfile}>{children}</AppShellContent></SidebarProvider>;
 }

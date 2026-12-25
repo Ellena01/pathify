@@ -8,6 +8,8 @@ import {
 } from 'lucide-react';
 
 type PreviewJob = {
+  source_url?: string | null;
+  work_mode?: string;
   id?: string | number;
   title?: string;
   organization?: string;
@@ -30,7 +32,7 @@ const STEPS = [
     n: '02',
     icon: Target,
     title: 'Get matched from every source at once',
-    body: 'We check job boards, fellowship lists, hackathons, and grant pages every hour, then score each listing against your profile so you know where you stand.',
+    body: 'Pathify stores source-linked listings and compares stated requirements with your self-reported profile. Always confirm current requirements on the original listing.',
     tags: ['Hourly sync', '4-factor score', 'Skill gaps'],
   },
   {
@@ -44,19 +46,21 @@ const STEPS = [
 
 export default function HomePage() {
   const [preview, setPreview] = useState<PreviewJob[]>([]);
+  const [previewError, setPreviewError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/jobs', { signal: controller.signal })
-      .then(r => r.ok ? r.json() : [])
-      .then(d => {
-        if (Array.isArray(d)) setPreview(d.slice(0, 3));
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    fetch('/api/jobs?pageSize=3', { signal: controller.signal })
+      .then(async (response) => {
+        const body = await response.json().catch(() => null);
+        if (!response.ok || !Array.isArray(body?.items)) throw new Error(body?.error || 'The catalog preview is unavailable.');
+        return body.items;
       })
-      .catch(() => {
-        // The public catalog remains browsable if its preview is unavailable.
-        // An empty catalog is shown, never fabricated listings.
-      });
+      .then((items: PreviewJob[]) => setPreview(items.slice(0, 3)))
+      .catch((error) => { if (error?.name !== 'AbortError' || !controller.signal.aborted) setPreviewError(error instanceof Error ? error.message : 'The catalog preview is unavailable.'); })
+      .finally(() => clearTimeout(timeout));
     return () => controller.abort();
   }, []);
 
@@ -130,7 +134,7 @@ export default function HomePage() {
         <div className="relative mx-auto max-w-6xl px-5 py-24 sm:px-8 sm:py-32">
           <p className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-zinc-400">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            50+ verified sources, refreshed every hour
+            Source-linked opportunities · requirements remain your responsibility
           </p>
 
           <h1 className="mt-6 max-w-3xl text-4xl font-semibold leading-[1.05] tracking-tight text-white sm:text-6xl lg:text-7xl">
@@ -259,7 +263,7 @@ export default function HomePage() {
                 Live opportunities
               </h2>
               <p className="mt-1 text-sm text-zinc-400">
-                Real listings from the Pathify catalog, refreshed daily
+                Listings from the Pathify catalog. Confirm deadlines and requirements at the source.
               </p>
             </div>
             <Link
@@ -313,7 +317,7 @@ export default function HomePage() {
                       <span>{String(opp.opportunity_type ?? '').replace(/_/g, ' ') || 'Opportunity'}</span>
                       <span className="flex items-center gap-1 text-emerald-400">
                         <CheckCircle2 className="h-3 w-3" />
-                        {opp.verification_status === 'high' ? 'Verified' : 'Check Details'}
+                        {opp.verification_status === 'high' ? 'Source reviewed' : 'Review at source'}
                       </span>
                     </div>
 
@@ -324,7 +328,7 @@ export default function HomePage() {
                     </Link>
 
                     <p className="mt-1.5 text-sm text-zinc-400">
-                      {opp.organization} · {opp.location}
+                      {opp.organization} · {opp.location || 'Location not stated'}
                     </p>
 
                     {skills.length > 0 && (

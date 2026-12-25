@@ -1,17 +1,16 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import Link from 'next/link';
 import { Search, MapPin, Users, Shield, Filter } from 'lucide-react';
-import { createClient } from '@/utils/supabase/client';
 
 export default function OrgPage() {
   const [skill, setSkill] = useState('');
   const [location, setLocation] = useState('');
   const [q, setQ] = useState('');
-  const [profiles, setProfiles] = useState<any[]>([]);
+  const [profiles, setProfiles] = useState<Array<{ id?: string; display_name: string; role: string; country: string; location: string; skills?: string[]; bio?: string }>>([]);
   const [loading, setLoading] = useState(false);
 
-  const fetchTalent = async () => {
+  const fetchTalent = useCallback(async () => {
     setLoading(true);
     const params = new URLSearchParams();
     if (skill) params.set('skill', skill);
@@ -24,9 +23,12 @@ export default function OrgPage() {
       setProfiles(Array.isArray(d) ? d : []);
     } catch { setProfiles([]); }
     setLoading(false);
-  };
+  }, [q, skill, location]);
 
-  useEffect(() => { fetchTalent(); }, []);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void fetchTalent(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [fetchTalent]);
 
   return (
     <div className="min-h-screen bg-zinc-950 pathify-glow text-[#F5F5F7]">

@@ -57,9 +57,11 @@ export default function SkillsPage() {
     try {
       const res = await fetch('/api/jobs', { cache: 'no-store' });
       if (!res.ok) throw new Error(`Request failed (${res.status})`);
-      const rows: unknown = await res.json();
+      const body = await res.json() as { items?: unknown[]; error?: string };
+      if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+      const rows = Array.isArray(body.items) ? body.items : [];
       const counts = new Map<string, number>();
-      if (Array.isArray(rows)) {
+      if (rows.length) {
         for (const raw of rows) {
           const row = raw as { skills_required?: unknown };
           const required = Array.isArray(row.skills_required) ? row.skills_required : [];
@@ -84,7 +86,8 @@ export default function SkillsPage() {
     try {
       const res = await fetch('/api/match?limit=40', { cache: 'no-store' });
       if (!res.ok) throw new Error(`Request failed (${res.status})`);
-      const data = (await res.json()) as { matches?: MatchedOpportunity[] };
+      const data = (await res.json()) as { matches?: MatchedOpportunity[]; error?: string };
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
       const matches = Array.isArray(data.matches) ? data.matches : [];
 
       const counts = new Map<string, number>();

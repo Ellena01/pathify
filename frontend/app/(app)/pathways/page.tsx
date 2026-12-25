@@ -92,7 +92,8 @@ export default function PathwaysPage() {
   }, []);
 
   useEffect(() => {
-    void load();
+    const timer = window.setTimeout(() => { void load(); }, 0);
+    return () => window.clearTimeout(timer);
   }, [load]);
 
   // With no computed matches, fall back to skills the user has not declared,

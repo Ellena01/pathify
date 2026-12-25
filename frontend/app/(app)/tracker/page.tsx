@@ -1,447 +1,92 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import {
-  Plus,
-  Trash2,
-  ExternalLink,
-  Loader2,
-  AlertCircle,
-  CheckSquare,
-  ChevronDown,
-  ChevronUp,
-  Clock,
-} from 'lucide-react';
-
+import { AlertCircle, Archive, Calendar, ExternalLink, History, Loader2, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
-import {
-  PIPELINE_STAGES,
-  STAGE_META,
-  coerceStage,
-  daysUntil,
-  parseTrackedRow,
-  type TrackedOpportunity,
-  type TrackerStage,
-} from '@/lib/tracker';
+import { apiRequest } from '@/lib/client-api';
+import { STAGE_META, TRACKER_STAGES, daysUntil, type ApplicationEvent, type TrackedOpportunity, type TrackerStage } from '@/lib/tracker';
 import { safeHref } from '@/lib/security';
 
-/**
- * Kanban application tracker.
- *
- * Stage changes go through `POST /api/tracker`, which authenticates the user
- * and scopes the update to their own row. The previous implementation issued
- * UPDATEs directly from the browser against `saved_jobs` — a table that had no
- * UPDATE RLS policy at all, so every stage change silently failed while the UI
- * optimistically showed success.
- *
- * Supports both drag-and-drop and click-to-advance, because drag-and-drop is
- * unusable on touch.
- */
-
-interface DragState {
-  id: string;
-  from: TrackerStage;
-}
+interface DetailResponse { items: TrackedOpportunity[]; history?: ApplicationEvent[] }
+interface Draft { title: string; organization: string; location: string; url: string; stage: TrackerStage; deadline: string; notes: string; next_action: string; priority: 'low' | 'normal' | 'high'; progress: number; applied_at: string }
+const emptyDraft: Draft = { title: '', organization: '', location: '', url: '', stage: 'wishlist', deadline: '', notes: '', next_action: '', priority: 'normal', progress: 0, applied_at: '' };
+const field = 'mt-1.5 h-10 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 text-sm text-white outline-none focus:border-violet-400/50';
 
 export default function TrackerPage() {
   const [items, setItems] = useState<TrackedOpportunity[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState<Set<string>>(new Set());
-  const [drag, setDrag] = useState<DragState | null>(null);
-  const [overStage, setOverStage] = useState<TrackerStage | null>(null);
-  const [showClosed, setShowClosed] = useState(false);
-
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [filter, setFilter] = useState<TrackerStage | 'all'>('all');
+  const [showArchived, setShowArchived] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [selected, setSelected] = useState<TrackedOpportunity | null>(null);
+  const [history, setHistory] = useState<ApplicationEvent[]>([]);
+  const [edit, setEdit] = useState<Draft>(emptyDraft);
   const load = useCallback(async () => {
-    try {
-      setError(null);
-      const res = await fetch('/api/tracker', { cache: 'no-store' });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || `Failed to load tracker (${res.status})`);
-      }
-      const body = (await res.json()) as { items?: unknown[] };
-      setItems(
-        (body.items ?? [])
-          .map((row) => parseTrackedRow(row as Record<string, unknown>))
-          .filter((row): row is TrackedOpportunity => row !== null)
-      );
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not load tracker');
-    } finally {
-      setLoading(false);
-    }
+    setLoading(true); setError('');
+    try { const body = await apiRequest<{ items: TrackedOpportunity[] }>('/api/tracker'); setItems(body.items ?? []); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Your application tracker could not be loaded.'); }
+    finally { setLoading(false); }
   }, []);
-
   useEffect(() => {
-    void load();
+    const timer = window.setTimeout(() => { void load(); }, 0);
+    return () => window.clearTimeout(timer);
   }, [load]);
-
-  const move = useCallback(
-    async (id: string, stage: TrackerStage) => {
-      const target = items.find((i) => i.id === id);
-      if (!target || target.stage === stage) return;
-
-      const previous = target.stage;
-
-      // Optimistic update, reverted on failure.
-      setItems((prev) => prev.map((i) => (i.id === id ? { ...i, stage } : i)));
-      setPending((prev) => new Set(prev).add(id));
-      setError(null);
-
-      try {
-        const res = await fetch('/api/tracker', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id, stage }),
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(body.error || `Could not move card (${res.status})`);
-        }
-      } catch (e) {
-        setItems((prev) => prev.map((i) => (i.id === id ? { ...i, stage: previous } : i)));
-        setError(e instanceof Error ? e.message : 'Could not move card');
-      } finally {
-        setPending((prev) => {
-          const next = new Set(prev);
-          next.delete(id);
-          return next;
-        });
-      }
-    },
-    [items]
-  );
-
-  const remove = useCallback(
-    async (id: string) => {
-      const snapshot = items;
-      setItems((prev) => prev.filter((i) => i.id !== id));
-      setError(null);
-      try {
-        const res = await fetch(`/api/tracker?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-        if (!res.ok) throw new Error('Could not remove card');
-      } catch (e) {
-        setItems(snapshot);
-        setError(e instanceof Error ? e.message : 'Could not remove card');
-      }
-    },
-    [items]
-  );
-
-  const byStage = useMemo(() => {
-    const grouped = new Map<TrackerStage, TrackedOpportunity[]>();
-    for (const stage of PIPELINE_STAGES) grouped.set(stage, []);
-    grouped.set('rejected', []);
-    grouped.set('withdrawn', []);
-
-    for (const item of items) {
-      const stage = coerceStage(item.stage);
-      const bucket = grouped.get(stage);
-      if (bucket) bucket.push(item);
-    }
-    return grouped;
-  }, [items]);
-
-  const closedItems = useMemo(
-    () => [...(byStage.get('rejected') ?? []), ...(byStage.get('withdrawn') ?? [])],
-    [byStage]
-  );
-
-  const activeCount = PIPELINE_STAGES.reduce(
-    (sum, stage) => sum + (byStage.get(stage)?.length ?? 0),
-    0
-  );
-
-  return (
-    <PageHeader
-      eyebrow="Progress"
-      title="Application Tracker"
-      subtitle="Move each opportunity through your pipeline. Drag a card, or use the stage control on each card."
-      actions={
-        <div className="flex items-center gap-2 text-xs">
-          <span className="px-2.5 py-1 rounded-full bg-white/[0.05] border border-white/[0.08] text-[#A1A1AA]">
-            {activeCount} active
-          </span>
-          {closedItems.length > 0 && (
-            <span className="px-2.5 py-1 rounded-full bg-white/[0.05] border border-white/[0.08] text-[#6B7280]">
-              {closedItems.length} closed
-            </span>
-          )}
-        </div>
-      }
-    >
-      {error && (
-        <div
-          role="alert"
-          className="mb-5 flex items-start gap-2.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.08] px-4 py-3 text-sm text-rose-300"
-        >
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {loading ? (
-        <div className="flex items-center justify-center py-24 text-[#8B8B96]">
-          <Loader2 className="w-5 h-5 animate-spin mr-2" />
-          Loading your pipeline…
-        </div>
-      ) : items.length === 0 ? (
-        <EmptyState />
-      ) : (
-        <>
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-            {PIPELINE_STAGES.map((stage) => {
-              const meta = STAGE_META[stage];
-              const cards = byStage.get(stage) ?? [];
-              const isOver = overStage === stage;
-
-              return (
-                <section
-                  key={stage}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setOverStage(stage);
-                  }}
-                  onDragLeave={() => setOverStage((s) => (s === stage ? null : s))}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setOverStage(null);
-                    const id = e.dataTransfer.getData('text/plain') || drag?.id;
-                    if (id) void move(id, stage);
-                    setDrag(null);
-                  }}
-                  aria-label={`${meta.label} — ${cards.length} item${cards.length === 1 ? '' : 's'}`}
-                  className={`flex flex-col rounded-2xl border transition-colors min-h-[10rem] ${
-                    isOver
-                      ? 'border-[#8B5CF6]/50 bg-[#8B5CF6]/[0.07]'
-                      : 'border-white/[0.07] bg-white/[0.02]'
-                  }`}
-                >
-                  <header className="flex items-center justify-between px-3.5 py-3 border-b border-white/[0.06]">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className={`w-1.5 h-1.5 rounded-full ${meta.dot} shrink-0`} />
-                      <h2 className="text-[13px] font-semibold text-[#F5F5F7] truncate">
-                        {meta.label}
-                      </h2>
-                    </div>
-                    <span className="text-[11px] tabular-nums text-[#8B8B96] shrink-0 ml-2">
-                      {cards.length}
-                    </span>
-                  </header>
-
-                  <div className="flex-1 p-2.5 space-y-2.5">
-                    {cards.length === 0 ? (
-                      <p className="text-[11px] text-[#4B4B5A] px-1 py-3 text-center">
-                        Drop here
-                      </p>
-                    ) : (
-                      cards.map((card) => (
-                        <Card
-                          key={card.id}
-                          card={card}
-                          isPending={pending.has(card.id)}
-                          onDragStart={(e) => {
-                            e.dataTransfer.setData('text/plain', card.id);
-                            e.dataTransfer.effectAllowed = 'move';
-                            setDrag({ id: card.id, from: card.stage });
-                          }}
-                          onDragEnd={() => {
-                            setDrag(null);
-                            setOverStage(null);
-                          }}
-                          onMove={(stage) => void move(card.id, stage)}
-                          onRemove={() => void remove(card.id)}
-                        />
-                      ))
-                    )}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-
-          {closedItems.length > 0 && (
-            <section className="mt-8">
-              <button
-                type="button"
-                onClick={() => setShowClosed((v) => !v)}
-                aria-expanded={showClosed}
-                className="flex items-center gap-2 text-sm font-medium text-[#8B8B96] hover:text-[#F5F5F7] transition-colors"
-              >
-                {showClosed ? (
-                  <ChevronUp className="w-4 h-4" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" />
-                )}
-                Closed applications ({closedItems.length})
-              </button>
-
-              {showClosed && (
-                <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                  {closedItems.map((card) => (
-                    <Card
-                      key={card.id}
-                      card={card}
-                      isPending={pending.has(card.id)}
-                      onDragStart={() => undefined}
-                      onDragEnd={() => undefined}
-                      onMove={(stage) => void move(card.id, stage)}
-                      onRemove={() => void remove(card.id)}
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
-        </>
-      )}
-    </PageHeader>
-  );
-}
-
-// ---------------------------------------------------------------------------
-
-interface CardProps {
-  card: TrackedOpportunity;
-  isPending: boolean;
-  onDragStart: (e: React.DragEvent) => void;
-  onDragEnd: () => void;
-  onMove: (stage: TrackerStage) => void;
-  onRemove: () => void;
-}
-
-function Card({ card, isPending, onDragStart, onDragEnd, onMove, onRemove }: CardProps) {
-  const [menuOpen, setMenuOpen] = useState(false);
-  const days = daysUntil(card.deadline);
-  const meta = STAGE_META[card.stage];
-
-  const deadlineTone =
-    days === null || days > 14
-      ? 'text-[#8B8B96]'
-      : days < 0
-        ? 'text-[#6B7280] line-through'
-        : days <= 3
-          ? 'text-[#F87171]'
-          : 'text-[#FBBF24]';
-
-  return (
-    <article
-      draggable={!isPending}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
-      className={`group relative rounded-xl border bg-[#0d0a1f] p-3 transition-all ${
-        isPending ? 'opacity-60' : 'hover:border-white/[0.14] cursor-grab active:cursor-grabbing'
-      } border-white/[0.08]`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <h3 className="text-[13px] font-semibold text-[#F5F5F7] leading-snug line-clamp-2">
-          {card.title}
-        </h3>
-        {isPending && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#8B5CF6] shrink-0 mt-0.5" />}
-      </div>
-
-      {card.organization && (
-        <p className="mt-1 text-[11px] text-[#8B8B96] truncate">{card.organization}</p>
-      )}
-
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-        {card.matchScore !== null && (
-          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums bg-[#8B5CF6]/15 text-[#A78BFA] border border-[#8B5CF6]/20">
-            {card.matchScore}%
-          </span>
-        )}
-        {card.deadline && (
-          <span className={`inline-flex items-center gap-1 text-[10px] ${deadlineTone}`}>
-            <Clock className="w-2.5 h-2.5" />
-            {days !== null && days < 0 ? 'closed' : `${days}d`}
-          </span>
-        )}
-      </div>
-
-      <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2">
-        {/* Click-to-advance: the accessible path, and the only usable one on touch. */}
-        <label className="flex items-center gap-1.5 min-w-0 flex-1">
-          <span className="sr-only">Stage for {card.title}</span>
-          <select
-            value={card.stage}
-            disabled={isPending}
-            onChange={(e) => onMove(coerceStage(e.target.value))}
-            className={`w-full text-[11px] font-medium rounded-lg px-2 py-1.5 border bg-transparent ${meta.accent} focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]/50 cursor-pointer disabled:opacity-50`}
-          >
-            {PIPELINE_STAGES.map((s) => (
-              <option key={s} value={s} className="bg-[#0d0a1f] text-[#F5F5F7]">
-                {STAGE_META[s].label}
-              </option>
-            ))}
-            <option value="rejected" className="bg-[#0d0a1f] text-[#F5F5F7]">
-              Rejected
-            </option>
-            <option value="withdrawn" className="bg-[#0d0a1f] text-[#F5F5F7]">
-              Withdrawn
-            </option>
-          </select>
-        </label>
-
-        <div className="flex items-center gap-0.5 shrink-0">
-          <a
-            href={safeHref(card.jobUrl)}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`Open ${card.title}`}
-            className="p-1.5 rounded-lg text-[#8B8B96] hover:text-white hover:bg-white/[0.06] transition-colors"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
-          <button
-            type="button"
-            onClick={() => setMenuOpen((v) => !v)}
-            aria-label={`More actions for ${card.title}`}
-            aria-expanded={menuOpen}
-            className="p-1.5 rounded-lg text-[#8B8B96] hover:text-white hover:bg-white/[0.06] transition-colors"
-          >
-            <Plus className={`w-3.5 h-3.5 transition-transform ${menuOpen ? 'rotate-45' : ''}`} />
-          </button>
-        </div>
-      </div>
-
-      {menuOpen && (
-        <div className="mt-2 pt-2 border-t border-white/[0.06] flex justify-end">
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false);
-              onRemove();
-            }}
-            className="inline-flex items-center gap-1.5 text-[11px] text-rose-400 hover:text-rose-300 transition-colors"
-          >
-            <Trash2 className="w-3 h-3" />
-            Remove
-          </button>
-        </div>
-      )}
-    </article>
-  );
-}
-
-function EmptyState() {
-  return (
-    <div className="rounded-2xl border border-dashed border-white/[0.12] bg-white/[0.02] py-20 px-6 text-center">
-      <div className="w-12 h-12 rounded-2xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/20 flex items-center justify-center mx-auto mb-4">
-        <CheckSquare className="w-5 h-5 text-[#8B5CF6]" />
-      </div>
-      <h2 className="text-base font-semibold text-[#F5F5F7] mb-1.5">Your pipeline is empty</h2>
-      <p className="text-sm text-[#8B8B96] max-w-sm mx-auto mb-6">
-        Save opportunities you are interested in and they will appear here, ready to track from
-        wishlist through to offer.
-      </p>
-      <Link
-        href="/opportunities"
-        className="inline-flex items-center gap-2 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] px-4 py-2.5 text-sm font-semibold text-white transition-colors shadow-[0_0_20px_rgba(139,92,246,0.25)]"
-      >
-        Browse opportunities
-      </Link>
-    </div>
-  );
+  const visible = useMemo(() => items.filter((item) => (showArchived ? Boolean(item.archivedAt) : !item.archivedAt) && (filter === 'all' || item.stage === filter)), [items, filter, showArchived]);
+  const updateItem = (updated: TrackedOpportunity) => { setItems((old) => old.map((item) => item.id === updated.id ? updated : item)); setSelected((current) => current?.id === updated.id ? updated : current); };
+  const changeStage = async (item: TrackedOpportunity, stage: TrackerStage) => {
+    if (busy || stage === item.stage) return; setBusy(item.id); setError('');
+    try { const body = await apiRequest<{ item: TrackedOpportunity }>('/api/tracker', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id, stage }) }); updateItem(body.item); setNotice(`Moved to ${STAGE_META[stage].label}.`); if (selected?.id === item.id) void openDetail(item.id); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'The application stage was not changed.'); }
+    finally { setBusy(''); }
+  };
+  const addManual = async (event: React.FormEvent) => {
+    event.preventDefault(); if (busy) return; setBusy('new'); setError('');
+    try {
+      const body = await apiRequest<{ item: TrackedOpportunity }>('/api/tracker', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ manual: true, application_url: draft.url, title: draft.title, organization: draft.organization, location: draft.location, stage: draft.stage, deadline: draft.deadline || null, notes: draft.notes, next_action: draft.next_action, priority: draft.priority, progress: draft.progress, applied_at: draft.applied_at ? new Date(draft.applied_at).toISOString() : null }) });
+      setItems((old) => [body.item, ...old]); setAdding(false); setDraft(emptyDraft); setNotice('Manual application saved.');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'The manual application was not saved.'); }
+    finally { setBusy(''); }
+  };
+  const openDetail = async (id: string) => {
+    setBusy(id); setError('');
+    try {
+      const body = await apiRequest<DetailResponse>(`/api/tracker?id=${encodeURIComponent(id)}`); const item = body.items[0]; if (!item) throw new Error('Application not found.');
+      setSelected(item); setHistory(body.history ?? []); setEdit({ title: item.title, organization: item.organization ?? '', location: item.location ?? '', url: item.jobUrl, stage: item.stage, deadline: item.deadline ?? '', notes: item.notes, next_action: item.nextAction ?? '', priority: item.priority, progress: item.progress, applied_at: item.appliedAt?.slice(0, 10) ?? '' });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Application details could not be loaded.'); }
+    finally { setBusy(''); }
+  };
+  const saveDetail = async (event: React.FormEvent) => {
+    event.preventDefault(); if (!selected || busy) return; setBusy(selected.id); setError('');
+    try {
+      const manual = selected.source === 'user_entered';
+      const body = await apiRequest<{ item: TrackedOpportunity }>('/api/tracker', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: selected.id, stage: edit.stage, deadline: edit.deadline || null, notes: edit.notes, next_action: edit.next_action, priority: edit.priority, progress: edit.progress, applied_at: edit.applied_at ? new Date(edit.applied_at).toISOString() : null, ...(manual ? { title: edit.title, organization: edit.organization, location: edit.location } : {}) }) });
+      updateItem(body.item); setNotice('Application updated.'); await openDetail(selected.id);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Application changes were not saved.'); }
+    finally { setBusy(''); }
+  };
+  const remove = async (item: TrackedOpportunity) => {
+    if (busy || !window.confirm(`Remove “${item.title}” from your tracker? This also removes its history.`)) return;
+    setBusy(item.id); setError('');
+    try { await apiRequest(`/api/tracker?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' }); setItems((old) => old.filter((row) => row.id !== item.id)); if (selected?.id === item.id) setSelected(null); setNotice('Application removed.'); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'The application was not removed.'); }
+    finally { setBusy(''); }
+  };
+  const toggleArchive = async (item: TrackedOpportunity) => {
+    setBusy(item.id); setError('');
+    try { const body = await apiRequest<{ item: TrackedOpportunity }>('/api/tracker', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id, archived: !item.archivedAt }) }); updateItem(body.item); setNotice(item.archivedAt ? 'Application restored.' : 'Application archived.'); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Archive state was not changed.'); }
+    finally { setBusy(''); }
+  };
+  return <PageHeader eyebrow="Progress" title="Application Tracker" subtitle="Manage saved and manually entered applications. Every change is confirmed by the server.">
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-1.5">{(['all', ...TRACKER_STAGES] as const).map((stage) => <button key={stage} onClick={() => setFilter(stage)} className={`rounded-full px-3 py-1.5 text-xs ${filter === stage ? 'bg-violet-500/20 text-violet-200' : 'bg-white/[0.04] text-zinc-400'}`}>{stage === 'all' ? 'All stages' : STAGE_META[stage].label}</button>)}</div><div className="flex gap-2"><button onClick={() => setShowArchived(!showArchived)} className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-3 py-2 text-xs"><Archive className="h-3 w-3" />{showArchived ? 'Show active' : 'Show archived'}</button><button onClick={() => { setAdding(!adding); setError(''); }} className="inline-flex items-center gap-1 rounded-lg bg-violet-500 px-3 py-2 text-xs font-medium"><Plus className="h-3 w-3" />Add application</button></div></div>
+    {error && <div role="alert" className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-400/20 bg-red-400/10 p-3 text-sm text-red-200"><span className="flex items-center gap-2"><AlertCircle className="h-4 w-4" />{error}</span><button onClick={() => void load()} className="inline-flex items-center gap-1 underline"><RefreshCw className="h-3 w-3" />Retry</button></div>}{notice && <p role="status" className="mb-4 text-sm text-emerald-300">{notice}</p>}
+    {adding && <form onSubmit={(event) => void addManual(event)} className="mb-6 grid gap-4 rounded-2xl border border-violet-400/20 bg-white/[0.03] p-5 sm:grid-cols-2"><h2 className="font-semibold sm:col-span-2">Add a manual application</h2><label className="text-xs text-zinc-400">Title<input required maxLength={200} className={field} value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></label><label className="text-xs text-zinc-400">Organization<input maxLength={160} className={field} value={draft.organization} onChange={(e) => setDraft({ ...draft, organization: e.target.value })} /></label><label className="text-xs text-zinc-400">Application URL<input required type="url" className={field} value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://…" /></label><label className="text-xs text-zinc-400">Location<input maxLength={160} className={field} value={draft.location} onChange={(e) => setDraft({ ...draft, location: e.target.value })} /></label><label className="text-xs text-zinc-400">Stage<select className={field} value={draft.stage} onChange={(e) => setDraft({ ...draft, stage: e.target.value as TrackerStage })}>{TRACKER_STAGES.map((stage) => <option key={stage} value={stage}>{STAGE_META[stage].label}</option>)}</select></label><label className="text-xs text-zinc-400">Deadline<input type="date" className={field} value={draft.deadline} onChange={(e) => setDraft({ ...draft, deadline: e.target.value })} /></label><label className="text-xs text-zinc-400 sm:col-span-2">Notes<textarea maxLength={4000} rows={3} className={`${field} h-auto py-2`} value={draft.notes} onChange={(e) => setDraft({ ...draft, notes: e.target.value })} /></label><div className="flex gap-2 sm:col-span-2"><button disabled={busy === 'new'} className="rounded-lg bg-violet-500 px-4 py-2 text-sm">{busy === 'new' ? 'Saving…' : 'Save application'}</button><button type="button" onClick={() => setAdding(false)} className="rounded-lg border border-white/10 px-4 py-2 text-sm">Cancel</button></div></form>}
+    {loading ? <div className="flex items-center gap-2 py-20 text-zinc-400"><Loader2 className="h-5 w-5 animate-spin" />Loading tracker…</div> : visible.length === 0 ? <div className="rounded-2xl border border-dashed border-white/10 p-12 text-center"><h2 className="font-semibold">{showArchived ? 'No archived applications' : 'No applications here'}</h2><p className="mt-2 text-sm text-zinc-400">Save a catalog opportunity or add an application manually.</p><Link href="/opportunities" className="mt-4 inline-block text-sm text-violet-300">Browse opportunities</Link></div> : <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{visible.map((item) => { const days = daysUntil(item.deadline); return <article key={item.id} className="rounded-2xl border border-white/10 bg-white/[0.03] p-4"><div className="flex items-start justify-between gap-3"><div className="min-w-0"><h2 className="truncate font-semibold">{item.title}</h2><p className="mt-1 truncate text-xs text-zinc-400">{item.organization || 'Organization not stated'}</p></div><span className={`rounded-full border px-2 py-1 text-[10px] ${STAGE_META[item.stage].accent}`}>{STAGE_META[item.stage].short}</span></div><div className="mt-3 flex flex-wrap gap-3 text-xs text-zinc-500">{item.deadline && <span className="inline-flex items-center gap-1"><Calendar className="h-3 w-3" />{item.deadline}{days !== null && days < 0 ? ' · passed' : ''}</span>}<span>{item.source === 'user_entered' ? 'Manual entry' : 'Catalog entry'}</span><span>{item.priority} priority</span></div><label className="mt-4 block text-xs text-zinc-500">Stage<select disabled={Boolean(busy)} value={item.stage} onChange={(e) => void changeStage(item, e.target.value as TrackerStage)} className={field}>{TRACKER_STAGES.map((stage) => <option key={stage} value={stage}>{STAGE_META[stage].label}</option>)}</select></label><div className="mt-4 flex flex-wrap items-center gap-3"><button disabled={Boolean(busy)} onClick={() => void openDetail(item.id)} className="inline-flex items-center gap-1 text-xs text-violet-300"><Pencil className="h-3 w-3" />Details & history</button><a target="_blank" rel="noopener noreferrer" href={safeHref(item.jobUrl, '#')} className="inline-flex items-center gap-1 text-xs text-zinc-300">Application<ExternalLink className="h-3 w-3" /></a><button disabled={Boolean(busy)} onClick={() => void toggleArchive(item)} className="inline-flex items-center gap-1 text-xs text-zinc-400"><Archive className="h-3 w-3" />{item.archivedAt ? 'Restore' : 'Archive'}</button><button disabled={Boolean(busy)} onClick={() => void remove(item)} className="inline-flex items-center gap-1 text-xs text-rose-300"><Trash2 className="h-3 w-3" />Remove</button>{busy === item.id && <Loader2 className="h-3 w-3 animate-spin" />}</div></article>; })}</div>}
+    {selected && <div className="fixed inset-0 z-50 flex justify-end bg-black/70" role="presentation"><div role="dialog" aria-modal="true" aria-labelledby="tracker-detail-title" className="h-full w-full max-w-xl overflow-y-auto border-l border-white/10 bg-zinc-950 p-5"><div className="flex items-center justify-between"><h2 id="tracker-detail-title" className="text-xl font-semibold">Application details</h2><button onClick={() => setSelected(null)} className="rounded-lg border border-white/10 px-3 py-1 text-sm">Close</button></div><form onSubmit={(event) => void saveDetail(event)} className="mt-5 grid gap-4 sm:grid-cols-2">{selected.source === 'user_entered' && <><label className="text-xs text-zinc-400">Title<input required className={field} value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} /></label><label className="text-xs text-zinc-400">Organization<input className={field} value={edit.organization} onChange={(e) => setEdit({ ...edit, organization: e.target.value })} /></label><label className="text-xs text-zinc-400">Location<input className={field} value={edit.location} onChange={(e) => setEdit({ ...edit, location: e.target.value })} /></label></>}<label className="text-xs text-zinc-400">Stage<select className={field} value={edit.stage} onChange={(e) => setEdit({ ...edit, stage: e.target.value as TrackerStage })}>{TRACKER_STAGES.map((stage) => <option key={stage} value={stage}>{STAGE_META[stage].label}</option>)}</select></label><label className="text-xs text-zinc-400">Deadline<input type="date" className={field} value={edit.deadline} onChange={(e) => setEdit({ ...edit, deadline: e.target.value })} /></label><label className="text-xs text-zinc-400">Applied date<input type="date" className={field} value={edit.applied_at} onChange={(e) => setEdit({ ...edit, applied_at: e.target.value })} /></label><label className="text-xs text-zinc-400">Priority<select className={field} value={edit.priority} onChange={(e) => setEdit({ ...edit, priority: e.target.value as Draft['priority'] })}>{['low','normal','high'].map((priority) => <option key={priority}>{priority}</option>)}</select></label><label className="text-xs text-zinc-400">Progress (0–100)<input type="number" min={0} max={100} className={field} value={edit.progress} onChange={(e) => setEdit({ ...edit, progress: Number(e.target.value) })} /></label><label className="text-xs text-zinc-400 sm:col-span-2">Next action<input maxLength={500} className={field} value={edit.next_action} onChange={(e) => setEdit({ ...edit, next_action: e.target.value })} /></label><label className="text-xs text-zinc-400 sm:col-span-2">Notes<textarea rows={5} maxLength={4000} className={`${field} h-auto py-2`} value={edit.notes} onChange={(e) => setEdit({ ...edit, notes: e.target.value })} /></label><button disabled={busy === selected.id} className="w-fit rounded-lg bg-violet-500 px-4 py-2 text-sm">{busy === selected.id ? 'Saving…' : 'Save changes'}</button></form><section className="mt-8 border-t border-white/10 pt-5"><h3 className="flex items-center gap-2 font-semibold"><History className="h-4 w-4 text-violet-400" />Stage history</h3>{history.length ? <ol className="mt-3 space-y-3">{history.map((event) => <li key={event.id} className="border-l border-white/10 pl-3 text-sm"><p>{event.fromStage ? `${STAGE_META[event.fromStage].label} → ` : ''}{STAGE_META[event.toStage].label}</p><p className="mt-1 text-xs text-zinc-500">{new Date(event.createdAt).toLocaleString()}{event.note ? ` · ${event.note}` : ''}</p></li>)}</ol> : <p className="mt-3 text-sm text-zinc-500">No stage events were returned.</p>}</section></div></div>}
+  </PageHeader>;
 }

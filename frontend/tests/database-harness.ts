@@ -15,6 +15,7 @@ const migrations = [
   'migrations/20261225_catalog_sources_work_modes.sql',
   'migrations/20261225_match_persistence_rpc.sql',
   'migrations/20261225_opportunity_dedupe_fingerprint.sql',
+  'migrations/20261225_auth_readiness.sql',
 ];
 
 export type TestDatabase = Awaited<ReturnType<typeof createTestDatabase>>;
